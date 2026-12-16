@@ -22,9 +22,11 @@ public sealed class StrategicWorldState
     public List<CaravanOrder> ActiveCaravans { get; } = new();
     public List<EcosystemEvent> RecentEvents { get; } = new();
 
-    // Flat contiguous cache for cache-friendly O(T) scans (rebuilt only when Town count changes; never hashed)
+    // Flat contiguous caches for cache-friendly O(N) scans with 0 enumerator allocations (never hashed)
     private TownState[] _townsFlatCache = Array.Empty<TownState>();
     private int _townsFlatCachedCount = -1;
+    private FactionState[] _factionsFlatCache = Array.Empty<FactionState>();
+    private int _factionsFlatCachedCount = -1;
 
     public ReadOnlySpan<TownState> GetTownsSpan()
     {
@@ -42,6 +44,26 @@ public sealed class StrategicWorldState
         }
         return _townsFlatCache;
     }
+
+    public ReadOnlySpan<FactionState> GetFactionsSpan()
+    {
+        int count = Factions.Count;
+        if (_factionsFlatCachedCount != count)
+        {
+            var arr = count == 0 ? Array.Empty<FactionState>() : new FactionState[count];
+            int idx = 0;
+            foreach (var f in Factions.Values)
+            {
+                arr[idx++] = f;
+            }
+            _factionsFlatCache = arr;
+            _factionsFlatCachedCount = count;
+        }
+        return _factionsFlatCache;
+    }
+
+    public void InvalidateTownsCache() => _townsFlatCachedCount = -1;
+    public void InvalidateFactionsCache() => _factionsFlatCachedCount = -1;
 
     public void EmitEvent(EcosystemEventKind kind, string primaryId, string secondaryId, string summary)
     {
@@ -64,8 +86,10 @@ public sealed class StrategicWorldState
             removed.ClearVassalageState();
         }
 
-        foreach (var other in Factions.Values)
+        var factions = GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var other = factions[i];
             if (string.Equals(other.FactionId, factionId, StringComparison.Ordinal)) continue;
 
             FactionState.RemoveSorted(other.ActiveWars, factionId);
@@ -203,10 +227,11 @@ public sealed class StrategicWorldState
         h.Add(NextCaravanOrderId);
         h.Add(RegionalBanditryBonus);
 
-        h.Add(Factions.Count);
-        foreach (var kvp in Factions)
+        var factions = GetFactionsSpan();
+        h.Add(factions.Length);
+        for (int i = 0; i < factions.Length; i++)
         {
-            kvp.Value.Hash(ref h);
+            factions[i].Hash(ref h);
         }
 
         var towns = GetTownsSpan();

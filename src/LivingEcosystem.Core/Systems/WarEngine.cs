@@ -34,8 +34,10 @@ public sealed class WarEngine
 
     private static void DecayLandlessFactions(StrategicWorldState state, EcosystemLogger? logger)
     {
-        foreach (var faction in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var faction = factions[i];
             if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) continue;
             if (faction.FactionId == "traders_guild") continue;
 
@@ -97,8 +99,10 @@ public sealed class WarEngine
         }
 
         ulong battleCounter = 0;
-        foreach (var attacker in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int fIdx = 0; fIdx < factions.Length; fIdx++)
         {
+            var attacker = factions[fIdx];
             if (attacker.IsEradicated || attacker.ActiveWars.Count == 0) continue;
             if (attacker.HasTrait(FactionTraits.PlayerFaction)) continue;
             if (attacker.HasTrait(FactionTraits.PlayingTall)) continue;
@@ -290,8 +294,10 @@ public sealed class WarEngine
     private void CheckGovernanceCaps(StrategicWorldState state, EcosystemLogger? logger)
     {
         _scratchBandits.Clear();
-        foreach (var f in state.Factions.Values)
+        var allFactions = state.GetFactionsSpan();
+        for (int i = 0; i < allFactions.Length; i++)
         {
+            var f = allFactions[i];
             if (!f.IsEradicated && f.HasTrait(FactionTraits.MinorBandit))
             {
                 _scratchBandits.Add(f);
@@ -338,6 +344,7 @@ public sealed class WarEngine
                     CommandChainAlive = 2
                 };
                 state.Factions[splinterId] = splinter;
+                state.InvalidateFactionsCache();
             }
             else
             {
@@ -365,8 +372,10 @@ public sealed class WarEngine
 
     private void CheckBalanceOfPowerCoalitions(StrategicWorldState state, EcosystemLogger? logger)
     {
-        foreach (var aggressor in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int aIdx = 0; aIdx < factions.Length; aIdx++)
         {
+            var aggressor = factions[aIdx];
             if (aggressor.IsEradicated) continue;
             if (aggressor.GlobalThreatIndex > 0.0)
             {
@@ -376,8 +385,9 @@ public sealed class WarEngine
             if (aggressor.GlobalThreatIndex < 70.0) continue;
 
             _scratchCoalition.Clear();
-            foreach (var other in state.Factions.Values)
+            for (int oIdx = 0; oIdx < factions.Length; oIdx++)
             {
+                var other = factions[oIdx];
                 if (other.IsEradicated || other.FactionId == aggressor.FactionId) continue;
                 if (other.OverlordFactionId == aggressor.FactionId || aggressor.OverlordFactionId == other.FactionId) continue;
                 if (other.HasTrait(FactionTraits.PlayingTall) ||

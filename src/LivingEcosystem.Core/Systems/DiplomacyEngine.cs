@@ -21,8 +21,10 @@ public sealed class DiplomacyEngine
 
     private static void UpdateOverextension(StrategicWorldState state)
     {
-        foreach (var faction in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var faction = factions[i];
             if (faction.IsEradicated) continue;
             int ownedTowns = state.CountTownsOwnedBy(faction.FactionId);
             int totalManaged = ownedTowns + faction.VassalFactionIds.Count * 2;
@@ -249,8 +251,10 @@ public sealed class DiplomacyEngine
 
     private static void ProcessVassalTributesAndPlots(StrategicWorldState state, EcosystemLogger? logger)
     {
-        foreach (var vassal in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var vassal = factions[i];
             if (vassal.IsEradicated || string.IsNullOrEmpty(vassal.OverlordFactionId)) continue;
             if (!state.Factions.TryGetValue(vassal.OverlordFactionId, out var overlord) || overlord.IsEradicated)
             {

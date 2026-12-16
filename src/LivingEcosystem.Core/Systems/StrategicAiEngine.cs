@@ -13,8 +13,10 @@ public sealed class StrategicAiEngine
 {
     public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
-        foreach (var faction in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var faction = factions[i];
             if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) continue;
 
             if (faction.HasTrait(FactionTraits.PlayingTall))

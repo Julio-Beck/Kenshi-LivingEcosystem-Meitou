@@ -101,8 +101,10 @@ public sealed class StrategicSimulationEngine
     {
         int aliveFactions = 0;
         int activeWars = 0;
-        foreach (var f in State.Factions.Values)
+        var factions = State.GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var f = factions[i];
             if (!f.IsEradicated)
             {
                 aliveFactions++;
@@ -111,8 +113,10 @@ public sealed class StrategicSimulationEngine
         }
         int intactTowns = 0;
         int shortageTowns = 0;
-        foreach (var t in State.Towns.Values)
+        var towns = State.GetTownsSpan();
+        for (int i = 0; i < towns.Length; i++)
         {
+            var t = towns[i];
             if (!t.IsRazed) intactTowns++;
             if (t.HasShortage(CommodityCategory.Food) || t.HasShortage(CommodityCategory.Medical)) shortageTowns++;
         }
