@@ -93,8 +93,7 @@ public sealed class EcosystemSnapshot
                 or EcosystemEventKind.CoordinatedCoup
                 or EcosystemEventKind.FactionsUnified
                 or EcosystemEventKind.ContainmentCoalition
-                or EcosystemEventKind.PunitiveExpedition
-                or EcosystemEventKind.CaravanIntercepted)
+                or EcosystemEventKind.PunitiveExpedition)
             {
                 majorEvents.Add(new MajorEventView(ev.Sequence, ev.Summary));
             }

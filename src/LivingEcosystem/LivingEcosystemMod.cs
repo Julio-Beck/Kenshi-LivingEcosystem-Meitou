@@ -118,22 +118,13 @@ public sealed class LivingEcosystemMod : IMod
                 var ev = snap.MajorEvents[i];
                 if (ev.Sequence <= lastNotifiedSequence) continue;
                 lastNotifiedSequence = ev.Sequence;
-                if (notifyEnabled && !notifiedThisSnapshot && IsBannerWorthy(ev.Kind))
+                if (notifyEnabled && !notifiedThisSnapshot)
                 {
                     frame.Notify($"[LivingEcosystem] {ev.Summary}", error: false);
                     notifiedThisSnapshot = true;
                 }
             }
         });
-
-        static bool IsBannerWorthy(EcosystemEventKind kind) => kind is
-            EcosystemEventKind.TownConquered or
-            EcosystemEventKind.TownRazed or
-            EcosystemEventKind.FactionEradicated or
-            EcosystemEventKind.FalseSubmissionCoup or
-            EcosystemEventKind.FactionUnified or
-            EcosystemEventKind.ContainmentCoalitionFormed or
-            EcosystemEventKind.GovernanceFragmentation;
 
         // 6. Register Thread-Safe Dialogue Conditions (IDs 1100+, above reserved 1000..1006)
         c.AddDialogueCondition(1100, check =>
