@@ -1,3 +1,4 @@
+using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 
 namespace LivingEcosystem.Core.Systems;
@@ -9,14 +10,14 @@ public sealed class EconomyEngine
 {
     public const int MaxActiveCaravans = 24;
 
-    public void Tick(StrategicWorldState state)
+    public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
-        UpdateTownProductionAndConsumption(state);
-        AdvanceActiveCaravans(state);
-        GenerateProfitDrivenCaravans(state);
+        UpdateTownProductionAndConsumption(state, logger);
+        AdvanceActiveCaravans(state, logger);
+        GenerateProfitDrivenCaravans(state, logger);
     }
 
-    private static void UpdateTownProductionAndConsumption(StrategicWorldState state)
+    private static void UpdateTownProductionAndConsumption(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var town in state.Towns.Values)
         {
@@ -50,6 +51,9 @@ public sealed class EconomyEngine
                     // Shortage degrades garrison morale/quality and slows regeneration
                     town.GarrisonQuality = Math.Max(15.0, town.GarrisonQuality - 1.5);
                     town.Unrest = Math.Min(100.0, town.Unrest + 1.2);
+                    logger?.Debug(state.StrategicTick, LogSegment.Economy, "TownShortage",
+                        $"{town.Name} shortage (Food={town.GetStockpile(CommodityCategory.Food):F1}, Med={town.GetStockpile(CommodityCategory.Medical):F1})",
+                        $"FoodMult={town.GetPriceMultiplier(CommodityCategory.Food):F2}x, Quality={town.GarrisonQuality:F1}");
                 }
                 else
                 {
@@ -81,7 +85,7 @@ public sealed class EconomyEngine
         }
     }
 
-    private static void AdvanceActiveCaravans(StrategicWorldState state)
+    private static void AdvanceActiveCaravans(StrategicWorldState state, EcosystemLogger? logger)
     {
         for (int i = state.ActiveCaravans.Count - 1; i >= 0; i--)
         {
@@ -106,20 +110,20 @@ public sealed class EconomyEngine
             double roll = DeterministicRng.NextDouble(state.WorldSeed, state.StrategicTick, "caravan_risk", (ulong)caravan.OrderId);
             if (roll < Math.Clamp(risk, 0.01, 0.45))
             {
-                InterceptCaravan(state, caravan.OrderId, "Bandit Ambush / Raid");
+                InterceptCaravan(state, caravan.OrderId, "Bandit Ambush / Raid", logger);
                 state.ActiveCaravans.RemoveAt(i);
                 continue;
             }
 
             if (caravan.Progress >= 1.0)
             {
-                CompleteCaravan(state, caravan);
+                CompleteCaravan(state, caravan, logger);
                 state.ActiveCaravans.RemoveAt(i);
             }
         }
     }
 
-    private static void CompleteCaravan(StrategicWorldState state, CaravanOrder caravan)
+    private static void CompleteCaravan(StrategicWorldState state, CaravanOrder caravan, EcosystemLogger? logger)
     {
         caravan.IsCompleted = true;
         if (state.Towns.TryGetValue(caravan.DestinationTownId, out var dest) && !dest.IsRazed)
@@ -131,43 +135,47 @@ public sealed class EconomyEngine
             }
         }
 
+        long profitPaid = (long)Math.Max(100, caravan.ExpectedProfit);
         if (state.Factions.TryGetValue(caravan.FactionId, out var faction) && !faction.IsEradicated)
         {
-            faction.Cats += (long)Math.Max(100, caravan.ExpectedProfit);
+            faction.Cats += profitPaid;
         }
 
-        state.EmitEvent(
-            EcosystemEventKind.CaravanArrived,
-            caravan.OriginTownId,
-            caravan.DestinationTownId,
-            $"Caravan #{caravan.OrderId} ({caravan.Commodity}) delivered {caravan.Quantity:F0} units to {caravan.DestinationTownId}");
+        string msg = $"Caravan #{caravan.OrderId} ({caravan.Commodity}) delivered {caravan.Quantity:F0} units to {caravan.DestinationTownId}";
+        state.EmitEvent(EcosystemEventKind.CaravanArrived, caravan.OriginTownId, caravan.DestinationTownId, msg);
+        logger?.Info(state.StrategicTick, LogSegment.Economy, "CompleteCaravan", msg, $"Profit=+{profitPaid} Cats");
     }
 
     /// <summary>
     /// Section 2.2.2: Physical or off-screen interception destroys the cargo:
     /// destination remains in shortage, guard morale & quality drop.
     /// </summary>
-    public static bool InterceptCaravan(StrategicWorldState state, long orderId, string reason)
+    public static bool InterceptCaravan(StrategicWorldState state, long orderId, string reason, EcosystemLogger? logger = null)
     {
         var caravan = state.ActiveCaravans.Find(c => c.OrderId == orderId);
-        if (caravan is null || caravan.IsIntercepted || caravan.IsCompleted) return false;
+        if (caravan is null || caravan.IsIntercepted || caravan.IsCompleted)
+        {
+            logger?.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan",
+                $"Caravan #{orderId} not found or already finished ({reason})", "false");
+            return false;
+        }
 
         caravan.IsIntercepted = true;
+        double newQuality = 0.0;
         if (state.Towns.TryGetValue(caravan.DestinationTownId, out var dest) && !dest.IsRazed)
         {
             dest.GarrisonQuality = Math.Max(10.0, dest.GarrisonQuality - 4.5);
             dest.Unrest = Math.Min(100.0, dest.Unrest + 3.5);
+            newQuality = dest.GarrisonQuality;
         }
 
-        state.EmitEvent(
-            EcosystemEventKind.CaravanIntercepted,
-            caravan.DestinationTownId,
-            caravan.FactionId,
-            $"Caravan #{caravan.OrderId} ({caravan.Commodity}) to {caravan.DestinationTownId} intercepted ({reason}); garrison morale dropped!");
+        string msg = $"Caravan #{caravan.OrderId} ({caravan.Commodity}) to {caravan.DestinationTownId} intercepted ({reason}); garrison morale dropped!";
+        state.EmitEvent(EcosystemEventKind.CaravanIntercepted, caravan.DestinationTownId, caravan.FactionId, msg);
+        logger?.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan", msg, $"Intercepted=true, DestQuality={newQuality:F1}");
         return true;
     }
 
-    private static void GenerateProfitDrivenCaravans(StrategicWorldState state)
+    private static void GenerateProfitDrivenCaravans(StrategicWorldState state, EcosystemLogger? logger)
     {
         if (state.ActiveCaravans.Count >= MaxActiveCaravans) return;
 
@@ -239,11 +247,9 @@ public sealed class EconomyEngine
                         LinkedPlatoonTag = $"le_caravan_{id}"
                     };
                     state.ActiveCaravans.Add(order);
-                    state.EmitEvent(
-                        EcosystemEventKind.CaravanDispatched,
-                        bestOrigin.TownId,
-                        dest.TownId,
-                        $"Caravan #{id} dispatched {order.Quantity:F0} {cat} from {bestOrigin.Name} -> {dest.Name} (spread {destPrice:F2}x)");
+                    string msg = $"Caravan #{id} dispatched {order.Quantity:F0} {cat} from {bestOrigin.Name} -> {dest.Name} (spread {destPrice:F2}x)";
+                    state.EmitEvent(EcosystemEventKind.CaravanDispatched, bestOrigin.TownId, dest.TownId, msg);
+                    logger?.Info(state.StrategicTick, LogSegment.Economy, "DispatchCaravan", msg, $"OrderId={id}, ExpectedProfit={order.ExpectedProfit:F0}");
                     break;
                 }
             }

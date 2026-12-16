@@ -1,3 +1,4 @@
+using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 
 namespace LivingEcosystem.Core.Systems;
@@ -10,10 +11,10 @@ public sealed class DiplomacyEngine
 {
     public const int TicksRequiredForUnification = 20;
 
-    public void Tick(StrategicWorldState state)
+    public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
         UpdateOverextension(state);
-        ProcessVassalTributesAndPlots(state);
+        ProcessVassalTributesAndPlots(state, logger);
     }
 
     private static void UpdateOverextension(StrategicWorldState state)
@@ -58,24 +59,31 @@ public sealed class DiplomacyEngine
         string overlordId,
         string targetId,
         bool overlordHasSkeletonOrProstheticLeader = false,
-        bool offerPragmaticBenefits = false)
+        bool offerPragmaticBenefits = false,
+        EcosystemLogger? logger = null)
     {
         if (!state.Factions.TryGetValue(overlordId, out var overlord) ||
             !state.Factions.TryGetValue(targetId, out var target) ||
             overlord.IsEradicated || target.IsEradicated || overlordId == targetId)
         {
+            logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "AttemptVassalage",
+                $"Invalid vassalage request {overlordId} -> {targetId}", nameof(DiplomaticActionResult.InvalidTarget));
             return DiplomaticActionResult.InvalidTarget;
         }
 
         // Section 5.1.1: Major empires refuse full submission while intact (> 1 town)
         if (target.HasTrait(FactionTraits.MajorEmpire) && state.GetTownsOwnedBy(targetId).Count > 1)
         {
+            logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "AttemptVassalage",
+                $"{target.Name} refused full vassalage to {overlord.Name} (intact major empire)", nameof(DiplomaticActionResult.RejectedTooLarge));
             return DiplomaticActionResult.RejectedTooLarge;
         }
 
         int compat = ComputeCulturalCompatibility(overlord, target, overlordHasSkeletonOrProstheticLeader);
         if (compat <= -90)
         {
+            logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "AttemptVassalage",
+                $"{target.Name} rejected {overlord.Name} due to absolute cultural taboo (compat={compat})", nameof(DiplomaticActionResult.RejectedCulturalTaboo));
             return DiplomaticActionResult.RejectedCulturalTaboo;
         }
 
@@ -88,6 +96,8 @@ public sealed class DiplomacyEngine
 
         if (!pragmaticAccept && overlordPower < targetPower * 1.35)
         {
+            logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "AttemptVassalage",
+                $"{overlord.Name} ({overlordPower:F0}) lacked leverage over {target.Name} ({targetPower:F0})", nameof(DiplomaticActionResult.RejectedInsufficientPower));
             return DiplomaticActionResult.RejectedInsufficientPower;
         }
 
@@ -109,37 +119,53 @@ public sealed class DiplomacyEngine
 
         if (falseSubmission)
         {
-            state.EmitEvent(EcosystemEventKind.FalseSubmissionStarted, targetId, overlordId,
-                $"{target.Name} publicly submitted to {overlord.Name} (covertly plotting resistance).");
+            string msg = $"{target.Name} publicly submitted to {overlord.Name} (covertly plotting resistance).";
+            state.EmitEvent(EcosystemEventKind.FalseSubmissionStarted, targetId, overlordId, msg);
+            logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "AttemptVassalage", msg,
+                $"{DiplomaticActionResult.AcceptedAsFalseSubmission} (Compat={compat})");
             return DiplomaticActionResult.AcceptedAsFalseSubmission;
         }
 
-        state.EmitEvent(EcosystemEventKind.VassalageEstablished, targetId, overlordId,
-            $"{target.Name} became a vassal of {overlord.Name} (Trust: {target.TrustWithOverlord:F0}).");
+        string okMsg = $"{target.Name} became a vassal of {overlord.Name} (Trust: {target.TrustWithOverlord:F0}).";
+        state.EmitEvent(EcosystemEventKind.VassalageEstablished, targetId, overlordId, okMsg);
+        logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "AttemptVassalage", okMsg,
+            $"{DiplomaticActionResult.Accepted} (Pragmatic={pragmaticAccept}, Compat={compat})");
         return DiplomaticActionResult.Accepted;
     }
 
     /// <summary>
     /// Section 5.1.6: Counter-espionage inspection of a vassal's warehouses and caravans.
     /// </summary>
-    public static bool InspectVassalForPlot(StrategicWorldState state, string overlordId, string vassalId)
+    public static bool InspectVassalForPlot(StrategicWorldState state, string overlordId, string vassalId, EcosystemLogger? logger = null)
     {
-        if (!state.Factions.TryGetValue(vassalId, out var vassal)) return false;
-        if (!string.Equals(vassal.OverlordFactionId, overlordId, StringComparison.Ordinal)) return false;
+        if (!state.Factions.TryGetValue(vassalId, out var vassal))
+        {
+            logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "InspectVassalForPlot", $"Unknown vassal '{vassalId}'", "false");
+            return false;
+        }
+        if (!string.Equals(vassal.OverlordFactionId, overlordId, StringComparison.Ordinal))
+        {
+            logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "InspectVassalForPlot", $"'{vassalId}' is not a vassal of '{overlordId}'", "false");
+            return false;
+        }
 
         if (vassal.IsFalseSubmission && vassal.ClandestinePrepProgress >= 20.0)
         {
             vassal.PlotUncoveredByOverlord = true;
             vassal.ClandestineWeaponStock *= 0.25;
             vassal.ClandestinePrepProgress *= 0.3;
-            state.EmitEvent(EcosystemEventKind.PlotDiscovered, overlordId, vassalId,
-                $"Counter-espionage uncovered clandestine Masterwork weapon caches in {vassal.Name}! Coup disrupted.");
+            string msg = $"Counter-espionage uncovered clandestine Masterwork weapon caches in {vassal.Name}! Coup disrupted.";
+            state.EmitEvent(EcosystemEventKind.PlotDiscovered, overlordId, vassalId, msg);
+            logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "InspectVassalForPlot", msg, "PlotDiscovered=true");
             return true;
         }
+
+        logger?.Debug(state.StrategicTick, LogSegment.Diplomacy, "InspectVassalForPlot",
+            $"Inspection of {vassal.Name} by {overlordId} found no active plot (Prep={vassal.ClandestinePrepProgress:F0}%)", "false");
         return false;
     }
 
-    private static void ProcessVassalTributesAndPlots(StrategicWorldState state)
+    private static void ProcessVassalTributesAndPlots(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var vassal in state.Factions.Values)
         {
@@ -178,7 +204,7 @@ public sealed class DiplomacyEngine
 
                 if (!hostagesBlockCoup && vassal.ClandestinePrepProgress >= 100.0 && overlordVulnerable)
                 {
-                    ExecuteCoordinatedCoup(state, vassal, overlord);
+                    ExecuteCoordinatedCoup(state, vassal, overlord, logger);
                     continue;
                 }
             }
@@ -189,7 +215,7 @@ public sealed class DiplomacyEngine
                 vassal.TicksAtMaxTrust++;
                 if (vassal.TicksAtMaxTrust >= TicksRequiredForUnification)
                 {
-                    UnifyFactions(state, overlord, vassal);
+                    UnifyFactions(state, overlord, vassal, logger);
                 }
             }
             else
@@ -202,7 +228,7 @@ public sealed class DiplomacyEngine
     /// <summary>
     /// Section 5.2.3: Phase 3 — Secret Assassins + Trojan Horse + Blitz!
     /// </summary>
-    public static void ExecuteCoordinatedCoup(StrategicWorldState state, FactionState rebelVassal, FactionState overlord)
+    public static void ExecuteCoordinatedCoup(StrategicWorldState state, FactionState rebelVassal, FactionState overlord, EcosystemLogger? logger = null)
     {
         rebelVassal.OverlordFactionId = null;
         rebelVassal.IsFalseSubmission = false;
@@ -233,14 +259,15 @@ public sealed class DiplomacyEngine
         rebelVassal.ClandestineWeaponStock = 0.0;
         rebelVassal.ClandestinePrepProgress = 0.0;
 
-        state.EmitEvent(EcosystemEventKind.CoordinatedCoup, rebelVassal.FactionId, overlord.FactionId,
-            $"TREASON! {rebelVassal.Name} triggered a Coordinated Coup (Assassins + Trojan Horse + Blitz) against {overlord.Name}!");
+        string msg = $"TREASON! {rebelVassal.Name} triggered a Coordinated Coup (Assassins + Trojan Horse + Blitz) against {overlord.Name}!";
+        state.EmitEvent(EcosystemEventKind.CoordinatedCoup, rebelVassal.FactionId, overlord.FactionId, msg);
+        logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "ExecuteCoordinatedCoup", msg, $"OverlordCmdChain={overlord.CommandChainAlive}");
     }
 
     /// <summary>
     /// Section 5.3.2: Merges two aligned factions into a single unified political bloc.
     /// </summary>
-    public static void UnifyFactions(StrategicWorldState state, FactionState overlord, FactionState vassal)
+    public static void UnifyFactions(StrategicWorldState state, FactionState overlord, FactionState vassal, EcosystemLogger? logger = null)
     {
         overlord.Cats += vassal.Cats;
         overlord.Supplies += vassal.Supplies;
@@ -263,7 +290,8 @@ public sealed class DiplomacyEngine
         vassal.Supplies = 0;
         FactionState.RemoveSorted(overlord.VassalFactionIds, vassal.FactionId);
 
-        state.EmitEvent(EcosystemEventKind.FactionsUnified, overlord.FactionId, vassal.FactionId,
-            $"UNIFICATION! {vassal.Name} formally merged with {overlord.Name}, forming a unified political bloc!");
+        string msg = $"UNIFICATION! {vassal.Name} formally merged with {overlord.Name}, forming a unified political bloc!";
+        state.EmitEvent(EcosystemEventKind.FactionsUnified, overlord.FactionId, vassal.FactionId, msg);
+        logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "UnifyFactions", msg, $"NewGovCap={overlord.GovernanceCap}");
     }
 }

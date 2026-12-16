@@ -52,7 +52,25 @@ Kenshi/mods/LivingEcosystem/
    - `le-inspect united_cities flotsam_ninjas` — contraespionagem contra complô clandestino
    - `le-intercept 1` — simula interceptação de caravana ativa
 
-### 3. Validar Determinismo com `meitou-tools`
+### 3. Logs por Segmento, Controle e Exportação (Mod + MeitouClient `log.txt`)
+Cada segmento do mod (`Core`, `Economy`, `War`, `StrategicAi`, `Diplomacy`, `SaveLoad`, `Bridge`, `Commands`, `Dialogue`, `Ui`) registra ações, valores retornados e erros sem afetar o determinismo (`IStateHashed`).
+
+- **Settings → Mods:** ative/desative globalmente, escolha o nível mínimo (`Debug`/`Info`/`Warning`/`Error`), ative espelhamento no `log.txt` do MeitouClient e marque/desmarque cada segmento individualmente.
+- **Menu F10 (Debug):**
+  - `LE: Toggle Logging (On/Off)`
+  - `LE: Export Log Bundle (Mod + Meitou)` — exporta `.txt`, `.json`, `.csv` + cópia do `log.txt` do MeitouClient para `mods/LivingEcosystem/logs_export/bundle_<timestamp>/`.
+- **Console de Desenvolvedor:**
+  - `le-log-status` — status atual, nível, buffer e segmentos ativos
+  - `le-log-on` / `le-log-off` — liga ou desliga globalmente
+  - `le-log-level <Debug|Info|Warning|Error>` — ajusta o nível mínimo
+  - `le-log-seg <Segment|All> <on|off>` — liga/desliga um segmento específico (ex: `le-log-seg Economy on`)
+  - `le-log-tail [n] [segment]` — exibe as últimas `n` entradas (com filtro opcional por segmento)
+  - `le-log-clear` — limpa o buffer em memória
+  - `le-log-export [txt|json|csv] [caminho]` — exporta os logs do mod no formato escolhido
+  - `le-log-bundle [pasta]` — exporta pacote completo (`living_ecosystem.txt`, `.json`, `.csv` + `meitou_log.txt`)
+  - `le-log-meitou [n]` — lê diretamente as últimas `n` linhas do `log.txt` do MeitouClient no console
+
+### 4. Validar Determinismo com `meitou-tools`
 Na pasta do MeitouClient:
 ```bash
 ./meitou-tools mod-check "<pasta-do-save>" --mod "<caminho>/Kenshi/mods/LivingEcosystem"

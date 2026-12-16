@@ -1,3 +1,4 @@
+using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 
 namespace LivingEcosystem.Core.Systems;
@@ -8,7 +9,7 @@ namespace LivingEcosystem.Core.Systems;
 /// </summary>
 public sealed class StrategicAiEngine
 {
-    public void Tick(StrategicWorldState state)
+    public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
         foreach (var faction in state.Factions.Values)
         {
@@ -16,11 +17,11 @@ public sealed class StrategicAiEngine
 
             if (faction.HasTrait(FactionTraits.PlayingTall))
             {
-                TickPlayingTall(state, faction);
+                TickPlayingTall(state, faction, logger);
             }
             else
             {
-                TickDesperationAndCrisis(state, faction);
+                TickDesperationAndCrisis(state, faction, logger);
             }
         }
     }
@@ -28,7 +29,7 @@ public sealed class StrategicAiEngine
     /// <summary>
     /// Section 4.1.1 - 4.1.8: Computes Desperation Index and activates trait-specific survival measures.
     /// </summary>
-    private static void TickDesperationAndCrisis(StrategicWorldState state, FactionState faction)
+    private static void TickDesperationAndCrisis(StrategicWorldState state, FactionState faction, EcosystemLogger? logger)
     {
         double myPower = Math.Max(1.0, state.ComputeMilitaryPower(faction));
         double enemyPower = 0.0;
@@ -56,7 +57,7 @@ public sealed class StrategicAiEngine
 
             // 4.1.3 Asymmetric Sabotage: target enemy food caravans
             measures |= CrisisMeasures.AsymmetricSabotage;
-            ExecuteAsymmetricSabotage(state, faction);
+            ExecuteAsymmetricSabotage(state, faction, logger);
 
             // 4.1.6 Forced Mobilization / Slavery or Civil Militias
             measures |= CrisisMeasures.ForcedMobilization;
@@ -90,12 +91,13 @@ public sealed class StrategicAiEngine
         faction.ActiveCrisisMeasures = measures;
         if (measures != CrisisMeasures.None && previous == CrisisMeasures.None)
         {
-            state.EmitEvent(EcosystemEventKind.CrisisActivated, faction.FactionId, string.Empty,
-                $"{faction.Name} crossed Desperation {faction.DesperationIndex:F0}% and activated Crisis Protocols ({measures})!");
+            string msg = $"{faction.Name} crossed Desperation {faction.DesperationIndex:F0}% and activated Crisis Protocols ({measures})!";
+            state.EmitEvent(EcosystemEventKind.CrisisActivated, faction.FactionId, string.Empty, msg);
+            logger?.Warn(state.StrategicTick, LogSegment.StrategicAi, "CrisisActivated", msg, $"Measures={measures}");
         }
     }
 
-    private static void ExecuteAsymmetricSabotage(StrategicWorldState state, FactionState desperateFaction)
+    private static void ExecuteAsymmetricSabotage(StrategicWorldState state, FactionState desperateFaction, EcosystemLogger? logger)
     {
         // Intercept an enemy food caravan if one is in flight (Section 4.1.3)
         for (int i = 0; i < state.ActiveCaravans.Count; i++)
@@ -109,9 +111,10 @@ public sealed class StrategicAiEngine
             double roll = DeterministicRng.NextDouble(state.WorldSeed, state.StrategicTick, "sabotage", (ulong)caravan.OrderId);
             if (roll < 0.35)
             {
-                EconomyEngine.InterceptCaravan(state, caravan.OrderId, $"Sabotage by {desperateFaction.Name}");
-                state.EmitEvent(EcosystemEventKind.SabotageLaunched, desperateFaction.FactionId, dest.TownId,
-                    $"{desperateFaction.Name} sabotage squad ambushed food caravan bound for {dest.Name}!");
+                EconomyEngine.InterceptCaravan(state, caravan.OrderId, $"Sabotage by {desperateFaction.Name}", logger);
+                string msg = $"{desperateFaction.Name} sabotage squad ambushed food caravan bound for {dest.Name}!";
+                state.EmitEvent(EcosystemEventKind.SabotageLaunched, desperateFaction.FactionId, dest.TownId, msg);
+                logger?.Info(state.StrategicTick, LogSegment.StrategicAi, "AsymmetricSabotage", msg, $"OrderId={caravan.OrderId}, Roll={roll:F2}");
                 break;
             }
         }
@@ -121,7 +124,7 @@ public sealed class StrategicAiEngine
     /// Section 4.2.1 - 4.2.3: Non-expansionist factions invest in infrastructure/Masterwork gear
     /// and respond to aggression with surgical Punitive Expeditions or Trade Sanctions.
     /// </summary>
-    private static void TickPlayingTall(StrategicWorldState state, FactionState faction)
+    private static void TickPlayingTall(StrategicWorldState state, FactionState faction, EcosystemLogger? logger)
     {
         var towns = state.GetTownsOwnedBy(faction.FactionId);
 
@@ -134,6 +137,9 @@ public sealed class StrategicAiEngine
                 town.InfrastructureLevel++;
                 town.GarrisonQuality = Math.Min(98.0, town.GarrisonQuality + 8.0);
                 town.GarrisonMax += 10;
+                logger?.Info(state.StrategicTick, LogSegment.StrategicAi, "PlayingTall.UpgradeInfra",
+                    $"{faction.Name} upgraded {town.Name} infrastructure",
+                    $"InfraLevel={town.InfrastructureLevel}, Quality={town.GarrisonQuality:F1}");
             }
             else if (faction.Cats >= 10_000 && town.GarrisonQuality < 92.0)
             {
@@ -149,7 +155,7 @@ public sealed class StrategicAiEngine
             foreach (var enemyId in faction.ActiveWars.ToArray())
             {
                 if (!state.Factions.TryGetValue(enemyId, out var enemy) || enemy.IsEradicated) continue;
-                RespondToProvocation(state, faction, enemy, myPower);
+                RespondToProvocation(state, faction, enemy, myPower, logger);
             }
         }
     }
@@ -157,7 +163,7 @@ public sealed class StrategicAiEngine
     /// <summary>
     /// Section 4.2.3: Surgical Punitive Expedition (if stronger) or Trade Sanctions (if outnumbered).
     /// </summary>
-    public static void RespondToProvocation(StrategicWorldState state, FactionState tallFaction, FactionState aggressor, double? cachedPower = null)
+    public static void RespondToProvocation(StrategicWorldState state, FactionState tallFaction, FactionState aggressor, double? cachedPower = null, EcosystemLogger? logger = null)
     {
         double myPower = cachedPower ?? state.ComputeMilitaryPower(tallFaction);
         double enemyPower = Math.Max(1.0, state.ComputeMilitaryPower(aggressor));
@@ -177,8 +183,9 @@ public sealed class StrategicAiEngine
                 FactionState.RemoveSorted(tallFaction.ActiveWars, aggressor.FactionId);
                 FactionState.RemoveSorted(aggressor.ActiveWars, tallFaction.FactionId);
 
-                state.EmitEvent(EcosystemEventKind.PunitiveExpedition, tallFaction.FactionId, aggressor.FactionId,
-                    $"{tallFaction.Name} launched a surgical punitive strike on {target.Name} (-{damage} garrison) and forced a truce with {aggressor.Name}!");
+                string msg = $"{tallFaction.Name} launched a surgical punitive strike on {target.Name} (-{damage} garrison) and forced a truce with {aggressor.Name}!";
+                state.EmitEvent(EcosystemEventKind.PunitiveExpedition, tallFaction.FactionId, aggressor.FactionId, msg);
+                logger?.Info(state.StrategicTick, LogSegment.StrategicAi, "RespondToProvocation", msg, $"Action=PunitiveExpedition, Damage={damage}");
             }
         }
         else
@@ -187,8 +194,9 @@ public sealed class StrategicAiEngine
             if (!tallFaction.HasSanctionAgainst(aggressor.FactionId))
             {
                 FactionState.AddSortedUnique(tallFaction.TradeSanctionsAgainst, aggressor.FactionId);
-                state.EmitEvent(EcosystemEventKind.TradeSanctionImposed, tallFaction.FactionId, aggressor.FactionId,
-                    $"{tallFaction.Name} imposed medical/tech trade sanctions on {aggressor.Name} and fortified static defenses!");
+                string msg = $"{tallFaction.Name} imposed medical/tech trade sanctions on {aggressor.Name} and fortified static defenses!";
+                state.EmitEvent(EcosystemEventKind.TradeSanctionImposed, tallFaction.FactionId, aggressor.FactionId, msg);
+                logger?.Warn(state.StrategicTick, LogSegment.StrategicAi, "RespondToProvocation", msg, $"Action=TradeSanction, MyPower={myPower:F1}, EnemyPower={enemyPower:F1}");
             }
             foreach (var town in state.GetTownsOwnedBy(tallFaction.FactionId))
             {

@@ -1,5 +1,6 @@
 using LivingEcosystem.Commands;
 using LivingEcosystem.Core;
+using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 using LivingEcosystem.Core.Systems;
 using LivingEcosystem.Snapshots;
@@ -32,6 +33,7 @@ public sealed class LivingEcosystemSystem :
     public const string ModId = "living_ecosystem";
 
     private readonly StrategicSimulationEngine _engine;
+    private readonly EcosystemLogger _logger;
     private int _slowWorldCounter;
     private int _strategicTickInterval;
     private bool _enableDynamicPrices;
@@ -40,10 +42,12 @@ public sealed class LivingEcosystemSystem :
     private int _lastPostedEventCount;
 
     public StrategicSimulationEngine Engine => _engine;
+    public EcosystemLogger Logger => _logger;
 
-    public LivingEcosystemSystem(LivingEcosystemSettings initialSettings)
+    public LivingEcosystemSystem(LivingEcosystemSettings initialSettings, EcosystemLogger logger)
     {
-        _engine = new StrategicSimulationEngine();
+        _logger = logger;
+        _engine = new StrategicSimulationEngine(logger: logger);
         _strategicTickInterval = Math.Max(1, initialSettings.StrategicTickInterval);
         _enableDynamicPrices = initialSettings.EnableDynamicPrices;
         _enableMapMarkers = initialSettings.EnableMapMarkers;
@@ -57,6 +61,9 @@ public sealed class LivingEcosystemSystem :
             _engine.State.WorldSeed = (ulong)world.Seed;
         }
         _lastPostedEventCount = _engine.State.RecentEvents.Count;
+        _logger.Info(_engine.State.StrategicTick, LogSegment.Bridge, "WorldReady",
+            $"World initialized (fromSave={fromSave}, seed=0x{_engine.State.WorldSeed:X16})",
+            $"Towns={_engine.State.Towns.Count}, Factions={_engine.State.Factions.Count}");
     }
 
     public void Inputs(World world, ReadOnlySpan<SimCommand> commands)
@@ -67,6 +74,7 @@ public sealed class LivingEcosystemSystem :
             {
                 case ForceStrategicTickCommand step:
                     int count = Math.Clamp(step.Count, 1, 100);
+                    _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "ForceStrategicTick", $"Executing {count} strategic tick(s)");
                     for (int i = 0; i < count; i++)
                     {
                         _engine.StepStrategicTick();
@@ -75,18 +83,23 @@ public sealed class LivingEcosystemSystem :
                     break;
 
                 case EcosystemDeclareWarCommand war:
+                    _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "DeclareWarCommand", $"Applying war: {war.FactionA} vs {war.FactionB}");
                     _engine.DeclareWar(war.FactionA, war.FactionB);
                     world.Post($"[LivingEcosystem] War declared: {war.FactionA} vs {war.FactionB}");
                     break;
 
                 case AttemptVassalageCommand vassal:
-                    var res = DiplomacyEngine.AttemptVassalage(_engine.State, vassal.OverlordId, vassal.TargetId, offerPragmaticBenefits: vassal.Pragmatic);
+                    var res = DiplomacyEngine.AttemptVassalage(_engine.State, vassal.OverlordId, vassal.TargetId, offerPragmaticBenefits: vassal.Pragmatic, logger: _logger);
+                    _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "AttemptVassalageCommand",
+                        $"Vassalage {vassal.OverlordId} -> {vassal.TargetId} (pragmatic={vassal.Pragmatic})", res.ToString());
                     world.Post($"[LivingEcosystem] Vassalage ({vassal.OverlordId} -> {vassal.TargetId}): {res}");
                     FlushNewEventsToHud(world);
                     break;
 
                 case InspectVassalCommand inspect:
-                    bool found = DiplomacyEngine.InspectVassalForPlot(_engine.State, inspect.OverlordId, inspect.VassalId);
+                    bool found = DiplomacyEngine.InspectVassalForPlot(_engine.State, inspect.OverlordId, inspect.VassalId, _logger);
+                    _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "InspectVassalCommand",
+                        $"Inspect {inspect.OverlordId} -> {inspect.VassalId}", $"PlotFound={found}");
                     world.Post(found
                         ? $"[LivingEcosystem] Counter-espionage uncovered a coup plot in {inspect.VassalId}!"
                         : $"[LivingEcosystem] Inspection of {inspect.VassalId} found no active plot.");
@@ -94,7 +107,9 @@ public sealed class LivingEcosystemSystem :
                     break;
 
                 case InterceptCaravanCommand intercept:
-                    bool ok = EconomyEngine.InterceptCaravan(_engine.State, intercept.OrderId, intercept.Reason);
+                    bool ok = EconomyEngine.InterceptCaravan(_engine.State, intercept.OrderId, intercept.Reason, _logger);
+                    _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "InterceptCaravanCommand",
+                        $"Intercept caravan #{intercept.OrderId} ({intercept.Reason})", $"Success={ok}");
                     if (ok) FlushNewEventsToHud(world);
                     break;
 
@@ -102,7 +117,15 @@ public sealed class LivingEcosystemSystem :
                     if (_engine.State.Towns.TryGetValue(shortage.TownId, out var town))
                     {
                         town.SetStockpile(shortage.Commodity, 2.0);
-                        world.Post($"[LivingEcosystem] {town.Name} entered {shortage.Commodity} shortage (price {town.GetPriceMultiplier(shortage.Commodity):F2}x).");
+                        double mult = town.GetPriceMultiplier(shortage.Commodity);
+                        _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "TriggerShortageCommand",
+                            $"Forced {shortage.Commodity} shortage in {town.Name}", $"PriceMult={mult:F2}x");
+                        world.Post($"[LivingEcosystem] {town.Name} entered {shortage.Commodity} shortage (price {mult:F2}x).");
+                    }
+                    else
+                    {
+                        _logger.Warn(_engine.State.StrategicTick, LogSegment.Commands, "TriggerShortageCommand",
+                            $"Unknown townId '{shortage.TownId}'", "NotFound");
                     }
                     break;
 
@@ -111,6 +134,8 @@ public sealed class LivingEcosystemSystem :
                     _enableDynamicPrices = cfg.EnableDynamicPrices;
                     _enableMapMarkers = cfg.EnableMapMarkers;
                     _postMajorEvents = cfg.PostMajorEvents;
+                    _logger.Debug(_engine.State.StrategicTick, LogSegment.Commands, "SyncSettingsCommand",
+                        $"Synced settings (interval={_strategicTickInterval}, prices={_enableDynamicPrices}, markers={_enableMapMarkers}, hud={_postMajorEvents})");
                     break;
             }
         }
@@ -174,7 +199,11 @@ public sealed class LivingEcosystemSystem :
         if (town is null) return price;
 
         double mult = town.GetPriceMultiplier(category);
-        return Math.Max(1L, (long)Math.Round(price * mult));
+        long adjusted = Math.Max(1L, (long)Math.Round(price * mult));
+        _logger.Debug(_engine.State.StrategicTick, LogSegment.Bridge, "TradePriceFilter.Price",
+            $"Item='{deal.Record}' ({category}) near {town.Name} (base={price})",
+            $"Adjusted={adjusted} ({mult:F2}x)");
+        return adjusted;
     }
 
     /// <summary>
@@ -198,13 +227,16 @@ public sealed class LivingEcosystemSystem :
 
         if (long.TryParse(tag.AsSpan("le_caravan_".Length), out long orderId))
         {
-            EconomyEngine.InterceptCaravan(_engine.State, orderId, $"Physical platoon lost ({notice.Gone})");
+            bool intercepted = EconomyEngine.InterceptCaravan(_engine.State, orderId, $"Physical platoon lost ({notice.Gone})", _logger);
+            _logger.Warn(_engine.State.StrategicTick, LogSegment.Bridge, "PlatoonChanged",
+                $"Physical caravan platoon '{tag}' lost ({notice.Gone})", $"Intercepted={intercepted}");
         }
     }
 
     public void RelationChanged(World world, in RelationChange change)
     {
-        // Reserved for bidirectional sync with vanilla faction relation drops
+        _logger.Debug(_engine.State.StrategicTick, LogSegment.Bridge, "RelationChanged",
+            $"Vanilla relation changed ({change.Cause})");
     }
 
     public object? Publish(World world)
@@ -214,6 +246,7 @@ public sealed class LivingEcosystemSystem :
 
     public void Hash(ref StateHasher h)
     {
+        // Note: EcosystemLogger is intentionally excluded from StateHasher to preserve determinism.
         h.Add(_slowWorldCounter);
         h.Add(_strategicTickInterval);
         h.Add(_enableDynamicPrices);
@@ -227,18 +260,40 @@ public sealed class LivingEcosystemSystem :
 
     public void Write(Stream s)
     {
-        using var bw = new BinaryWriter(s, System.Text.Encoding.UTF8, leaveOpen: true);
-        bw.Write(_slowWorldCounter);
-        StrategicSaveSerializer.Write(_engine.State, bw);
+        try
+        {
+            using var bw = new BinaryWriter(s, System.Text.Encoding.UTF8, leaveOpen: true);
+            bw.Write(_slowWorldCounter);
+            StrategicSaveSerializer.Write(_engine.State, bw);
+            _logger.Info(_engine.State.StrategicTick, LogSegment.SaveLoad, "SaveData.Write",
+                $"Serialized isolated mod save (Tick={_engine.State.StrategicTick}, Towns={_engine.State.Towns.Count}, Caravans={_engine.State.ActiveCaravans.Count})",
+                $"Hash=0x{_engine.State.ComputeHash():X16}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(_engine.State.StrategicTick, LogSegment.SaveLoad, "SaveData.Write", "Failed writing isolated mod save", ex);
+            throw;
+        }
     }
 
     public void Read(Stream s)
     {
-        using var br = new BinaryReader(s, System.Text.Encoding.UTF8, leaveOpen: true);
-        _slowWorldCounter = br.ReadInt32();
-        var loaded = StrategicSaveSerializer.Read(br);
-        _engine.ReplaceState(loaded);
-        _lastPostedEventCount = _engine.State.RecentEvents.Count;
+        try
+        {
+            using var br = new BinaryReader(s, System.Text.Encoding.UTF8, leaveOpen: true);
+            _slowWorldCounter = br.ReadInt32();
+            var loaded = StrategicSaveSerializer.Read(br);
+            _engine.ReplaceState(loaded);
+            _lastPostedEventCount = _engine.State.RecentEvents.Count;
+            _logger.Info(_engine.State.StrategicTick, LogSegment.SaveLoad, "SaveData.Read",
+                $"Restored isolated mod save (Tick={_engine.State.StrategicTick}, Towns={_engine.State.Towns.Count})",
+                $"Hash=0x{_engine.State.ComputeHash():X16}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(_engine.State.StrategicTick, LogSegment.SaveLoad, "SaveData.Read", "Failed reading isolated mod save", ex);
+            throw;
+        }
     }
 
     private TownState? FindClosestTown(float x, float z)

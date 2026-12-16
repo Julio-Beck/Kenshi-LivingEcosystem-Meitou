@@ -1,3 +1,4 @@
+using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 
 namespace LivingEcosystem.Core.Systems;
@@ -8,13 +9,13 @@ namespace LivingEcosystem.Core.Systems;
 /// </summary>
 public sealed class WarEngine
 {
-    public void Tick(StrategicWorldState state)
+    public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
         DecayRegionalBanditry(state);
-        ProcessHostileOccupationUnrest(state);
-        ResolveOffScreenCampaigns(state);
-        CheckGovernanceCaps(state);
-        CheckBalanceOfPowerCoalitions(state);
+        ProcessHostileOccupationUnrest(state, logger);
+        ResolveOffScreenCampaigns(state, logger);
+        CheckGovernanceCaps(state, logger);
+        CheckBalanceOfPowerCoalitions(state, logger);
     }
 
     private static void DecayRegionalBanditry(StrategicWorldState state)
@@ -25,7 +26,7 @@ public sealed class WarEngine
         }
     }
 
-    private static void ProcessHostileOccupationUnrest(StrategicWorldState state)
+    private static void ProcessHostileOccupationUnrest(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var town in state.Towns.Values)
         {
@@ -50,8 +51,9 @@ public sealed class WarEngine
                 {
                     town.GarrisonStrength = Math.Max(5, town.GarrisonStrength - 15);
                     town.Unrest = 60.0;
-                    state.EmitEvent(EcosystemEventKind.BattleResolved, town.TownId, town.OwnerFactionId,
-                        $"Popular uprising in {town.Name} weakened occupying garrison!");
+                    string msg = $"Popular uprising in {town.Name} weakened occupying garrison!";
+                    state.EmitEvent(EcosystemEventKind.BattleResolved, town.TownId, town.OwnerFactionId, msg);
+                    logger?.Warn(state.StrategicTick, LogSegment.War, "OccupationUprising", msg, $"Garrison={town.GarrisonStrength}, Unrest={town.Unrest:F0}");
                 }
             }
             else if (!town.IsUnderSiege && !town.HasShortage(CommodityCategory.Food))
@@ -61,7 +63,7 @@ public sealed class WarEngine
         }
     }
 
-    private static void ResolveOffScreenCampaigns(StrategicWorldState state)
+    private static void ResolveOffScreenCampaigns(StrategicWorldState state, EcosystemLogger? logger)
     {
         // Reset siege flags each tick before recalculating active fronts
         foreach (var town in state.Towns.Values)
@@ -101,7 +103,7 @@ public sealed class WarEngine
             if (targetTown is null) continue;
             if (!state.Factions.TryGetValue(targetTown.OwnerFactionId, out var defender)) continue;
 
-            ResolveTownBattle(state, attacker, defender, targetTown, bestDistance, ++battleCounter);
+            ResolveTownBattle(state, attacker, defender, targetTown, bestDistance, ++battleCounter, preferRaze: false, logger: logger);
         }
     }
 
@@ -112,7 +114,8 @@ public sealed class WarEngine
         TownState targetTown,
         double supplyDistance,
         ulong counter = 1,
-        bool preferRaze = false)
+        bool preferRaze = false,
+        EcosystemLogger? logger = null)
     {
         targetTown.IsUnderSiege = true;
 
@@ -148,17 +151,16 @@ public sealed class WarEngine
         // Consume local town medical supplies during battle
         targetTown.AddStockpile(CommodityCategory.Medical, -defenderLosses * 0.8);
 
-        state.EmitEvent(
-            EcosystemEventKind.BattleResolved,
-            attacker.FactionId,
-            targetTown.TownId,
-            $"{attacker.Name} assaulted {targetTown.Name} ({defender.Name}): atk -{attackerLosses}, garrison -{defenderLosses} (rem {targetTown.GarrisonStrength})");
+        string msg = $"{attacker.Name} assaulted {targetTown.Name} ({defender.Name}): atk -{attackerLosses}, garrison -{defenderLosses} (rem {targetTown.GarrisonStrength})";
+        state.EmitEvent(EcosystemEventKind.BattleResolved, attacker.FactionId, targetTown.TownId, msg);
+        logger?.Info(state.StrategicTick, LogSegment.War, "ResolveTownBattle", msg,
+            $"AtkPower={atkPower:F1}, DefPower={defPower:F1}, RemGarrison={targetTown.GarrisonStrength}, AtkSup={attacker.Supplies:F0}");
 
         // Section 3.2.1 & 3.2.2: Dynamic sovereignty transfer when garrison hits 0
         if (targetTown.GarrisonStrength <= 0)
         {
             bool raze = preferRaze || attacker.HasTrait(FactionTraits.MinorBandit) || attacker.HasTrait(FactionTraits.Criminal);
-            ConquerTown(state, attacker, defender, targetTown, raze ? ConquestOutcome.Razed : ConquestOutcome.Annexed);
+            ConquerTown(state, attacker, defender, targetTown, raze ? ConquestOutcome.Razed : ConquestOutcome.Annexed, logger);
         }
     }
 
@@ -167,7 +169,8 @@ public sealed class WarEngine
         FactionState winner,
         FactionState loser,
         TownState town,
-        ConquestOutcome outcome)
+        ConquestOutcome outcome,
+        EcosystemLogger? logger = null)
     {
         town.IsUnderSiege = false;
         winner.GlobalThreatIndex = Math.Min(100.0, winner.GlobalThreatIndex + 18.0);
@@ -179,8 +182,9 @@ public sealed class WarEngine
             town.Population = 0;
             town.GarrisonStrength = 0;
             state.RegionalBanditryBonus = Math.Min(25.0, state.RegionalBanditryBonus + 3.0);
-            state.EmitEvent(EcosystemEventKind.TownRazed, winner.FactionId, town.TownId,
-                $"{winner.Name} razed {town.Name} to ruins!");
+            string msg = $"{winner.Name} razed {town.Name} to ruins!";
+            state.EmitEvent(EcosystemEventKind.TownRazed, winner.FactionId, town.TownId, msg);
+            logger?.Warn(state.StrategicTick, LogSegment.War, "ConquerTown", msg, $"Outcome=Razed, Threat={winner.GlobalThreatIndex:F0}");
         }
         else
         {
@@ -188,8 +192,9 @@ public sealed class WarEngine
             town.GarrisonStrength = Math.Min(town.GarrisonMax, Math.Max(12, winner.Manpower / 5));
             town.GarrisonQuality = Math.Clamp(40.0 + winner.TechLevel * 10.0, 25.0, 90.0);
             town.Unrest = string.Equals(winner.FactionId, town.OriginalCultureFactionId, StringComparison.Ordinal) ? 10.0 : 65.0;
-            state.EmitEvent(EcosystemEventKind.TownConquered, winner.FactionId, town.TownId,
-                $"{winner.Name} annexed {town.Name} from {loser.Name}!");
+            string msg = $"{winner.Name} annexed {town.Name} from {loser.Name}!";
+            state.EmitEvent(EcosystemEventKind.TownConquered, winner.FactionId, town.TownId, msg);
+            logger?.Info(state.StrategicTick, LogSegment.War, "ConquerTown", msg, $"Outcome=Annexed, NewOwner={winner.FactionId}, Unrest={town.Unrest:F0}");
         }
 
         if (town.IsCapital)
@@ -197,13 +202,13 @@ public sealed class WarEngine
             loser.CommandChainAlive = Math.Max(0, loser.CommandChainAlive - 2);
         }
 
-        CheckFactionEradication(state, loser);
+        CheckFactionEradication(state, loser, logger);
     }
 
     /// <summary>
     /// Section 3.2.3 & 3.2.4: Complete faction eradication & diaspora remnants.
     /// </summary>
-    public static bool CheckFactionEradication(StrategicWorldState state, FactionState faction)
+    public static bool CheckFactionEradication(StrategicWorldState state, FactionState faction, EcosystemLogger? logger = null)
     {
         if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) return false;
 
@@ -233,10 +238,11 @@ public sealed class WarEngine
                 }
             }
 
-            state.EmitEvent(EcosystemEventKind.FactionEradicated, faction.FactionId, string.Empty,
-                $"{faction.Name} has been completely eradicated! Survivors scattered as diaspora bandits and refugees.");
+            string msg = $"{faction.Name} has been completely eradicated! Survivors scattered as diaspora bandits and refugees.";
+            state.EmitEvent(EcosystemEventKind.FactionEradicated, faction.FactionId, string.Empty, msg);
             state.EmitEvent(EcosystemEventKind.DiasporaSpawned, faction.FactionId, string.Empty,
                 $"Regional road banditry rose (+6.0) following the collapse of {faction.Name}.");
+            logger?.Warn(state.StrategicTick, LogSegment.War, "CheckFactionEradication", msg, $"Eradicated=true, Banditry={state.RegionalBanditryBonus:F1}");
             return true;
         }
         return false;
@@ -245,7 +251,7 @@ public sealed class WarEngine
     /// <summary>
     /// Section 6.2.3: Governance Cap breaks apart minor/bandit factions that over-expand.
     /// </summary>
-    private static void CheckGovernanceCaps(StrategicWorldState state)
+    private static void CheckGovernanceCaps(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var faction in state.Factions.Values)
         {
@@ -258,8 +264,9 @@ public sealed class WarEngine
                 var splinterTown = towns[^1];
                 splinterTown.OwnerFactionId = "rebel_splinter";
                 splinterTown.Unrest = 30.0;
-                state.EmitEvent(EcosystemEventKind.GovernanceFragmentation, faction.FactionId, splinterTown.TownId,
-                    $"{faction.Name} exceeded Governance Cap ({faction.GovernanceCap}); local warlord seceded in {splinterTown.Name}!");
+                string msg = $"{faction.Name} exceeded Governance Cap ({faction.GovernanceCap}); local warlord seceded in {splinterTown.Name}!";
+                state.EmitEvent(EcosystemEventKind.GovernanceFragmentation, faction.FactionId, splinterTown.TownId, msg);
+                logger?.Warn(state.StrategicTick, LogSegment.War, "CheckGovernanceCaps", msg, $"SplinterTown={splinterTown.TownId}");
             }
         }
     }
@@ -267,7 +274,7 @@ public sealed class WarEngine
     /// <summary>
     /// Section 6.2.4: Containment Coalitions (Balance of Power) when Global Threat Index spikes.
     /// </summary>
-    private static void CheckBalanceOfPowerCoalitions(StrategicWorldState state)
+    private static void CheckBalanceOfPowerCoalitions(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var aggressor in state.Factions.Values)
         {
@@ -310,8 +317,9 @@ public sealed class WarEngine
                 }
 
                 aggressor.GlobalThreatIndex = 50.0;
-                state.EmitEvent(EcosystemEventKind.ContainmentCoalition, aggressor.FactionId, string.Empty,
-                    $"Balance-of-Power Containment Coalition formed by {coalitionMembers.Count} factions against {aggressor.Name}!");
+                string msg = $"Balance-of-Power Containment Coalition formed by {coalitionMembers.Count} factions against {aggressor.Name}!";
+                state.EmitEvent(EcosystemEventKind.ContainmentCoalition, aggressor.FactionId, string.Empty, msg);
+                logger?.Warn(state.StrategicTick, LogSegment.War, "CheckBalanceOfPowerCoalitions", msg, $"CoalitionSize={coalitionMembers.Count}");
             }
         }
     }

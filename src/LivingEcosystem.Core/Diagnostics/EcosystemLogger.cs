@@ -1,0 +1,289 @@
+using System.Text;
+using System.Text.Json;
+
+namespace LivingEcosystem.Core.Diagnostics;
+
+[Flags]
+public enum LogSegment : uint
+{
+    None = 0,
+    Core = 1 << 0,
+    Economy = 1 << 1,
+    War = 1 << 2,
+    StrategicAi = 1 << 3,
+    Diplomacy = 1 << 4,
+    SaveLoad = 1 << 5,
+    Bridge = 1 << 6,
+    Commands = 1 << 7,
+    Dialogue = 1 << 8,
+    Ui = 1 << 9,
+    All = Core | Economy | War | StrategicAi | Diplomacy | SaveLoad | Bridge | Commands | Dialogue | Ui
+}
+
+public enum LogLevel : byte
+{
+    Debug = 0,
+    Info = 1,
+    Warning = 2,
+    Error = 3
+}
+
+public enum LogExportFormat : byte
+{
+    Txt = 0,
+    Json = 1,
+    Csv = 2
+}
+
+public sealed record LogEntry(
+    long Sequence,
+    ulong StrategicTick,
+    LogSegment Segment,
+    LogLevel Level,
+    string Operation,
+    string Message,
+    string? ReturnValue = null,
+    string? ErrorDetail = null);
+
+/// <summary>
+/// Thread-safe, deterministic-safe structured logger with per-segment toggles,
+/// level filtering, ring buffer, live host sink (Meitou log.txt), and TXT/JSON/CSV export.
+/// Never enters StateHasher so toggling logging never breaks MeitouClient determinism.
+/// </summary>
+public sealed class EcosystemLogger
+{
+    private readonly object _gate = new();
+    private readonly List<LogEntry> _entries = new();
+    private long _sequence;
+
+    public bool Enabled { get; set; } = true;
+    public LogLevel MinimumLevel { get; set; } = LogLevel.Info;
+    public LogSegment EnabledSegments { get; set; } = LogSegment.All;
+    public int MaxEntries { get; set; } = 5000;
+    public bool MirrorToHostLog { get; set; } = true;
+
+    /// <summary>Optional host sink (e.g. MeitouClient's ModContext.Log).</summary>
+    public Action<string>? HostSink { get; set; }
+
+    public int Count
+    {
+        get { lock (_gate) return _entries.Count; }
+    }
+
+    public bool IsEnabled(LogSegment segment, LogLevel level)
+    {
+        if (!Enabled) return false;
+        if (level < MinimumLevel) return false;
+        return (EnabledSegments & segment) != 0;
+    }
+
+    public void SetSegmentEnabled(LogSegment segment, bool enabled)
+    {
+        lock (_gate)
+        {
+            if (enabled) EnabledSegments |= segment;
+            else EnabledSegments &= ~segment;
+        }
+    }
+
+    public void Log(
+        ulong strategicTick,
+        LogSegment segment,
+        LogLevel level,
+        string operation,
+        string message,
+        string? returnValue = null,
+        string? errorDetail = null)
+    {
+        if (!IsEnabled(segment, level)) return;
+
+        LogEntry entry;
+        Action<string>? sink;
+        bool mirror;
+        lock (_gate)
+        {
+            if (!IsEnabled(segment, level)) return;
+
+            entry = new LogEntry(
+                ++_sequence,
+                strategicTick,
+                segment,
+                level,
+                operation,
+                message,
+                returnValue,
+                errorDetail);
+
+            _entries.Add(entry);
+            if (_entries.Count > MaxEntries)
+            {
+                int excess = _entries.Count - MaxEntries;
+                _entries.RemoveRange(0, excess);
+            }
+
+            sink = HostSink;
+            mirror = MirrorToHostLog;
+        }
+
+        if (mirror && sink is not null)
+        {
+            try
+            {
+                sink(FormatLine(entry));
+            }
+            catch
+            {
+                // Never let logging sink failures interrupt simulation
+            }
+        }
+    }
+
+    public void Debug(ulong tick, LogSegment seg, string op, string msg, string? ret = null)
+        => Log(tick, seg, LogLevel.Debug, op, msg, ret);
+
+    public void Info(ulong tick, LogSegment seg, string op, string msg, string? ret = null)
+        => Log(tick, seg, LogLevel.Info, op, msg, ret);
+
+    public void Warn(ulong tick, LogSegment seg, string op, string msg, string? ret = null)
+        => Log(tick, seg, LogLevel.Warning, op, msg, ret);
+
+    public void Error(ulong tick, LogSegment seg, string op, string msg, Exception? ex = null)
+        => Log(tick, seg, LogLevel.Error, op, msg, null, ex is null ? null : $"{ex.GetType().Name}: {ex.Message}");
+
+    public IReadOnlyList<LogEntry> Snapshot(LogSegment? segmentFilter = null, int? tailCount = null)
+    {
+        lock (_gate)
+        {
+            IEnumerable<LogEntry> query = _entries;
+            if (segmentFilter is { } seg && seg != LogSegment.All)
+            {
+                query = query.Where(e => (e.Segment & seg) != 0);
+            }
+
+            var list = query.ToList();
+            if (tailCount is { } n && n > 0 && list.Count > n)
+            {
+                return list.GetRange(list.Count - n, n);
+            }
+            return list;
+        }
+    }
+
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            _entries.Clear();
+        }
+    }
+
+    public string FormatStatus()
+    {
+        lock (_gate)
+        {
+            return $"[LE-Log] Enabled={Enabled} | Level>={MinimumLevel} | MirrorHost={MirrorToHostLog} | Buffered={_entries.Count}/{MaxEntries} | Segments={EnabledSegments}";
+        }
+    }
+
+    public string ExportToFile(string filePath, LogExportFormat format, LogSegment? segmentFilter = null)
+    {
+        var entries = Snapshot(segmentFilter);
+        string fullPath = Path.GetFullPath(filePath);
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string content = format switch
+        {
+            LogExportFormat.Json => ExportJson(entries),
+            LogExportFormat.Csv => ExportCsv(entries),
+            _ => ExportTxt(entries)
+        };
+
+        File.WriteAllText(fullPath, content, Encoding.UTF8);
+        return fullPath;
+    }
+
+    public static string FormatLine(LogEntry e)
+    {
+        var sb = new StringBuilder();
+        sb.Append($"[#{e.Sequence:D5}][T{e.StrategicTick}][{e.Segment}][{e.Level}] {e.Operation}: {e.Message}");
+        if (!string.IsNullOrEmpty(e.ReturnValue))
+        {
+            sb.Append($" => {e.ReturnValue}");
+        }
+        if (!string.IsNullOrEmpty(e.ErrorDetail))
+        {
+            sb.Append($" | ERROR: {e.ErrorDetail}");
+        }
+        return sb.ToString();
+    }
+
+    private static string ExportTxt(IReadOnlyList<LogEntry> entries)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"# LivingEcosystem Diagnostic Log Export (UTC {DateTimeOffset.UtcNow:O})");
+        sb.AppendLine($"# Total entries: {entries.Count}");
+        foreach (var e in entries)
+        {
+            sb.AppendLine(FormatLine(e));
+        }
+        return sb.ToString();
+    }
+
+    private static string ExportJson(IReadOnlyList<LogEntry> entries)
+    {
+        var payload = new
+        {
+            exportedAtUtc = DateTimeOffset.UtcNow.ToString("O"),
+            totalEntries = entries.Count,
+            entries
+        };
+        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ExportCsv(IReadOnlyList<LogEntry> entries)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("Sequence,StrategicTick,Segment,Level,Operation,Message,ReturnValue,ErrorDetail");
+        foreach (var e in entries)
+        {
+            sb.Append(e.Sequence).Append(',')
+              .Append(e.StrategicTick).Append(',')
+              .Append(e.Segment).Append(',')
+              .Append(e.Level).Append(',')
+              .Append(CsvEscape(e.Operation)).Append(',')
+              .Append(CsvEscape(e.Message)).Append(',')
+              .Append(CsvEscape(e.ReturnValue)).Append(',')
+              .AppendLine(CsvEscape(e.ErrorDetail));
+        }
+        return sb.ToString();
+    }
+
+    private static string CsvEscape(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        if (s.Contains(',') || s.Contains('"') || s.Contains('\n') || s.Contains('\r'))
+        {
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    public static bool TryParseSegment(string text, out LogSegment segment)
+    {
+        return Enum.TryParse(text, ignoreCase: true, out segment) && segment != LogSegment.None;
+    }
+
+    public static bool TryParseLevel(string text, out LogLevel level)
+    {
+        return Enum.TryParse(text, ignoreCase: true, out level);
+    }
+
+    public static bool TryParseExportFormat(string text, out LogExportFormat format)
+    {
+        return Enum.TryParse(text, ignoreCase: true, out format);
+    }
+}

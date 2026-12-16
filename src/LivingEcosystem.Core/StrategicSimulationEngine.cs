@@ -1,3 +1,4 @@
+using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 using LivingEcosystem.Core.Systems;
 
@@ -10,38 +11,71 @@ namespace LivingEcosystem.Core;
 public sealed class StrategicSimulationEngine
 {
     public StrategicWorldState State { get; private set; }
+    public EcosystemLogger Logger { get; }
     public EconomyEngine Economy { get; } = new();
     public WarEngine War { get; } = new();
     public StrategicAiEngine StrategicAi { get; } = new();
     public DiplomacyEngine Diplomacy { get; } = new();
 
-    public StrategicSimulationEngine(StrategicWorldState? initialState = null)
+    public StrategicSimulationEngine(StrategicWorldState? initialState = null, EcosystemLogger? logger = null)
     {
         State = initialState ?? KenshiPresetFactory.CreateDefaultWorld();
+        Logger = logger ?? new EcosystemLogger();
     }
 
     public void ReplaceState(StrategicWorldState loadedState)
     {
         State = loadedState;
+        Logger.Info(State.StrategicTick, LogSegment.SaveLoad, "ReplaceState",
+            $"Loaded state replaced (Factions={State.Factions.Count}, Towns={State.Towns.Count}, Caravans={State.ActiveCaravans.Count})",
+            $"Hash=0x{State.ComputeHash():X16}");
     }
 
     public void StepStrategicTick()
     {
         State.StrategicTick++;
-        Economy.Tick(State);
-        War.Tick(State);
-        StrategicAi.Tick(State);
-        Diplomacy.Tick(State);
+        ulong t = State.StrategicTick;
+        Logger.Debug(t, LogSegment.Core, "StepStrategicTick.Begin", $"Advancing strategic tick to {t}");
+
+        try
+        {
+            Economy.Tick(State, Logger);
+            War.Tick(State, Logger);
+            StrategicAi.Tick(State, Logger);
+            Diplomacy.Tick(State, Logger);
+
+            Logger.Debug(t, LogSegment.Core, "StepStrategicTick.End",
+                BuildStatusSummary(),
+                $"Caravans={State.ActiveCaravans.Count}");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(t, LogSegment.Core, "StepStrategicTick", $"Unhandled exception on strategic tick {t}", ex);
+            throw;
+        }
     }
 
     public void DeclareWar(string factionA, string factionB)
     {
-        if (!State.Factions.TryGetValue(factionA, out var a) || !State.Factions.TryGetValue(factionB, out var b)) return;
-        if (a.IsEradicated || b.IsEradicated || factionA == factionB) return;
+        if (!State.Factions.TryGetValue(factionA, out var a) || !State.Factions.TryGetValue(factionB, out var b))
+        {
+            Logger.Warn(State.StrategicTick, LogSegment.Diplomacy, "DeclareWar",
+                $"Failed: unknown faction(s) '{factionA}' / '{factionB}'", "false");
+            return;
+        }
+        if (a.IsEradicated || b.IsEradicated || factionA == factionB)
+        {
+            Logger.Warn(State.StrategicTick, LogSegment.Diplomacy, "DeclareWar",
+                $"Skipped invalid war declaration between '{factionA}' and '{factionB}'", "false");
+            return;
+        }
         FactionState.AddSortedUnique(a.ActiveWars, factionB);
         FactionState.AddSortedUnique(b.ActiveWars, factionA);
         FactionState.RemoveSorted(a.ActiveAlliances, factionB);
         FactionState.RemoveSorted(b.ActiveAlliances, factionA);
+
+        Logger.Info(State.StrategicTick, LogSegment.War, "DeclareWar",
+            $"War declared between {a.Name} ({factionA}) and {b.Name} ({factionB})", "AtWar=true");
     }
 
     public string BuildStatusSummary()
