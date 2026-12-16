@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>LivingEcosystem</AssemblyName>
+    <RootNamespace>LivingEcosystem</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Meitou.References" Version="0.33.0" />
+    <ProjectReference Include="..\LivingEcosystem.Core\LivingEcosystem.Core.csproj" />
+  </ItemGroup>
+</Project>

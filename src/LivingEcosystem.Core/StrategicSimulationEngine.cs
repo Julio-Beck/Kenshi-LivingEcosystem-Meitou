@@ -1,0 +1,197 @@
+using LivingEcosystem.Core.Models;
+using LivingEcosystem.Core.Systems;
+
+namespace LivingEcosystem.Core;
+
+/// <summary>
+/// Orchestrator for Layer 1 (Off-Screen Strategic Simulation).
+/// Runs cleanly inside MeitouClient's SlowWorld tick and in standalone xUnit tests.
+/// </summary>
+public sealed class StrategicSimulationEngine
+{
+    public StrategicWorldState State { get; private set; }
+    public EconomyEngine Economy { get; } = new();
+    public WarEngine War { get; } = new();
+    public StrategicAiEngine StrategicAi { get; } = new();
+    public DiplomacyEngine Diplomacy { get; } = new();
+
+    public StrategicSimulationEngine(StrategicWorldState? initialState = null)
+    {
+        State = initialState ?? KenshiPresetFactory.CreateDefaultWorld();
+    }
+
+    public void ReplaceState(StrategicWorldState loadedState)
+    {
+        State = loadedState;
+    }
+
+    public void StepStrategicTick()
+    {
+        State.StrategicTick++;
+        Economy.Tick(State);
+        War.Tick(State);
+        StrategicAi.Tick(State);
+        Diplomacy.Tick(State);
+    }
+
+    public void DeclareWar(string factionA, string factionB)
+    {
+        if (!State.Factions.TryGetValue(factionA, out var a) || !State.Factions.TryGetValue(factionB, out var b)) return;
+        if (a.IsEradicated || b.IsEradicated || factionA == factionB) return;
+        FactionState.AddSortedUnique(a.ActiveWars, factionB);
+        FactionState.AddSortedUnique(b.ActiveWars, factionA);
+        FactionState.RemoveSorted(a.ActiveAlliances, factionB);
+        FactionState.RemoveSorted(b.ActiveAlliances, factionA);
+    }
+
+    public string BuildStatusSummary()
+    {
+        int aliveFactions = 0;
+        int activeWars = 0;
+        foreach (var f in State.Factions.Values)
+        {
+            if (!f.IsEradicated) aliveFactions++;
+            activeWars += f.ActiveWars.Count;
+        }
+        int intactTowns = 0;
+        int shortageTowns = 0;
+        foreach (var t in State.Towns.Values)
+        {
+            if (!t.IsRazed) intactTowns++;
+            if (t.HasShortage(CommodityCategory.Food) || t.HasShortage(CommodityCategory.Medical)) shortageTowns++;
+        }
+
+        return $"[LivingEcosystem] Tick={State.StrategicTick} | Factions={aliveFactions}/{State.Factions.Count} | Towns={intactTowns}/{State.Towns.Count} (Shortages={shortageTowns}) | Caravans={State.ActiveCaravans.Count} | Wars={activeWars / 2} | Banditry=+{State.RegionalBanditryBonus:F1}";
+    }
+}
+
+/// <summary>
+/// Seeds a canonical Kenshi geopolitical baseline for immediate testing and world bridging.
+/// </summary>
+public static class KenshiPresetFactory
+{
+    public static StrategicWorldState CreateDefaultWorld(ulong seed = 0x4B454E534849UL)
+    {
+        var state = new StrategicWorldState { WorldSeed = seed };
+
+        AddFaction(state, "holy_nation", "The Holy Nation",
+            FactionTraits.Fanatic | FactionTraits.DictatorialSuperpower | FactionTraits.MajorEmpire,
+            cats: 120_000, supplies: 800, manpower: 420, tech: 2, govCap: 8);
+
+        AddFaction(state, "united_cities", "United Cities",
+            FactionTraits.Slaver | FactionTraits.Mercantile | FactionTraits.DictatorialSuperpower | FactionTraits.MajorEmpire,
+            cats: 180_000, supplies: 750, manpower: 450, tech: 2, govCap: 9);
+
+        AddFaction(state, "shek_kingdom", "Shek Kingdom",
+            FactionTraits.Honorable | FactionTraits.MajorEmpire,
+            cats: 70_000, supplies: 520, manpower: 320, tech: 2, govCap: 6);
+
+        AddFaction(state, "tech_hunters", "Tech Hunters",
+            FactionTraits.Scientific | FactionTraits.PlayingTall,
+            cats: 110_000, supplies: 600, manpower: 160, tech: 4, govCap: 4);
+
+        AddFaction(state, "traders_guild", "Traders Guild",
+            FactionTraits.Mercantile | FactionTraits.Slaver,
+            cats: 220_000, supplies: 650, manpower: 180, tech: 2, govCap: 5);
+
+        AddFaction(state, "flotsam_ninjas", "Flotsam Ninjas",
+            FactionTraits.Honorable,
+            cats: 25_000, supplies: 240, manpower: 110, tech: 2, govCap: 3);
+
+        AddFaction(state, "dust_bandits", "Dust Bandits",
+            FactionTraits.Criminal | FactionTraits.MinorBandit,
+            cats: 18_000, supplies: 180, manpower: 140, tech: 1, govCap: 2);
+
+        AddFaction(state, "deadcat", "Deadcat",
+            FactionTraits.PlayingTall | FactionTraits.Mercantile,
+            cats: 30_000, supplies: 260, manpower: 90, tech: 2, govCap: 2);
+
+        AddFaction(state, "player", "Player Faction",
+            FactionTraits.PlayerFaction,
+            cats: 25_000, supplies: 250, manpower: 60, tech: 2, govCap: 6);
+
+        // Initial canonical rivalries
+        FactionState.AddSortedUnique(state.Factions["holy_nation"].ActiveWars, "shek_kingdom");
+        FactionState.AddSortedUnique(state.Factions["shek_kingdom"].ActiveWars, "holy_nation");
+        FactionState.AddSortedUnique(state.Factions["holy_nation"].ActiveWars, "flotsam_ninjas");
+        FactionState.AddSortedUnique(state.Factions["flotsam_ninjas"].ActiveWars, "holy_nation");
+
+        // Iconic Kenshi towns (approximate world coordinates)
+        AddTown(state, "blister_hill", "Blister Hill", "holy_nation", -12000f, 18000f, isCapital: true, pop: 220, garrison: 95, foodProd: 55, medProd: 18);
+        AddTown(state, "stack", "Stack", "holy_nation", -19000f, 4000f, isCapital: false, pop: 150, garrison: 65, foodProd: 40, medProd: 12);
+        AddTown(state, "bad_teeth", "Bad Teeth", "holy_nation", -6000f, 5000f, isCapital: false, pop: 130, garrison: 60, foodProd: 38, medProd: 10);
+
+        AddTown(state, "heft", "Heft", "united_cities", 32000f, 24000f, isCapital: true, pop: 240, garrison: 100, foodProd: 20, medProd: 20, harsh: true);
+        AddTown(state, "sho_battai", "Sho-Battai", "united_cities", 24000f, 34000f, isCapital: false, pop: 180, garrison: 75, foodProd: 18, medProd: 16, harsh: true);
+
+        AddTown(state, "admag", "Admag", "shek_kingdom", -34000f, -12000f, isCapital: true, pop: 170, garrison: 85, foodProd: 16, medProd: 12);
+        AddTown(state, "squin", "Squin", "shek_kingdom", -24000f, -10000f, isCapital: false, pop: 140, garrison: 70, foodProd: 14, medProd: 10);
+
+        AddTown(state, "worlds_end", "World's End", "tech_hunters", -4000f, 34000f, isCapital: true, pop: 120, garrison: 65, foodProd: 24, medProd: 35, quality: 80, infra: 3);
+        AddTown(state, "flotsam_village", "Flotsam Village", "flotsam_ninjas", -16000f, 32000f, isCapital: true, pop: 80, garrison: 45, foodProd: 22, medProd: 14);
+        AddTown(state, "dust_king_tower", "Dust King's Tower", "dust_bandits", -12000f, -6000f, isCapital: true, pop: 60, garrison: 40, foodProd: 12, medProd: 6);
+        AddTown(state, "fishing_village", "Deadcat Fishing Village", "deadcat", -14000f, 44000f, isCapital: true, pop: 90, garrison: 45, foodProd: 45, medProd: 14);
+
+        return state;
+    }
+
+    private static void AddFaction(
+        StrategicWorldState state, string id, string name, FactionTraits traits,
+        long cats, double supplies, int manpower, int tech, int govCap)
+    {
+        state.Factions[id] = new FactionState
+        {
+            FactionId = id,
+            Name = name,
+            Traits = traits,
+            Cats = cats,
+            Supplies = supplies,
+            Manpower = manpower,
+            TechLevel = tech,
+            GovernanceCap = govCap
+        };
+    }
+
+    private static void AddTown(
+        StrategicWorldState state, string id, string name, string owner,
+        float x, float z, bool isCapital, int pop, int garrison,
+        double foodProd, double medProd, double quality = 55.0, int infra = 1, bool harsh = false)
+    {
+        var t = new TownState
+        {
+            TownId = id,
+            Name = name,
+            OwnerFactionId = owner,
+            OriginalCultureFactionId = owner,
+            X = x,
+            Z = z,
+            IsCapital = isCapital,
+            IsHarshEnvironment = harsh,
+            Population = pop,
+            GarrisonStrength = garrison,
+            GarrisonMax = garrison + 20,
+            GarrisonQuality = quality,
+            InfrastructureLevel = infra
+        };
+
+        t.Stockpiles[(int)CommodityCategory.Food] = pop * 0.9;
+        t.Stockpiles[(int)CommodityCategory.Medical] = pop * 0.5;
+        t.Stockpiles[(int)CommodityCategory.BuildingMaterials] = 80;
+        t.Stockpiles[(int)CommodityCategory.WeaponsArmour] = 60;
+        t.Stockpiles[(int)CommodityCategory.LuxuryContraband] = 40;
+
+        t.BaseDemand[(int)CommodityCategory.Food] = pop * 0.7;
+        t.BaseDemand[(int)CommodityCategory.Medical] = pop * 0.35;
+        t.BaseDemand[(int)CommodityCategory.BuildingMaterials] = 50;
+        t.BaseDemand[(int)CommodityCategory.WeaponsArmour] = 45;
+        t.BaseDemand[(int)CommodityCategory.LuxuryContraband] = 35;
+
+        t.ProductionRate[(int)CommodityCategory.Food] = foodProd;
+        t.ProductionRate[(int)CommodityCategory.Medical] = medProd;
+        t.ProductionRate[(int)CommodityCategory.BuildingMaterials] = 10;
+        t.ProductionRate[(int)CommodityCategory.WeaponsArmour] = 8;
+        t.ProductionRate[(int)CommodityCategory.LuxuryContraband] = 5;
+
+        state.Towns[id] = t;
+    }
+}

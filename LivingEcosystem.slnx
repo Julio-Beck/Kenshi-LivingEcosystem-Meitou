@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/LivingEcosystem.Core/LivingEcosystem.Core.csproj" />
+  <Project Path="src/LivingEcosystem/LivingEcosystem.csproj" />
+  <Project Path="tests/LivingEcosystem.Tests/LivingEcosystem.Tests.csproj" />
+</Solution>

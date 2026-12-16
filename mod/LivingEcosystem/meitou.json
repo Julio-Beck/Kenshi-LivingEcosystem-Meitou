@@ -1,0 +1,11 @@
+{
+  "id": "living_ecosystem",
+  "version": "0.1.0",
+  "apiVersion": 9,
+  "gameVersion": ">=0.33.0",
+  "assemblies": [
+    "LivingEcosystem.Core.dll",
+    "LivingEcosystem.dll"
+  ],
+  "entry": "LivingEcosystem.LivingEcosystemMod"
+}
