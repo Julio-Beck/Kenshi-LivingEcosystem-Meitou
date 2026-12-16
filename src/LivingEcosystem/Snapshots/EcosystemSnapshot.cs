@@ -11,13 +11,12 @@ public sealed class EcosystemSnapshot
 {
     public ulong StrategicTick { get; init; }
     public string Summary { get; init; } = string.Empty;
-    public bool EnableMapMarkers { get; init; } = true;
     public IReadOnlyList<TownSnapshotView> Towns { get; init; } = Array.Empty<TownSnapshotView>();
     public IReadOnlyList<FactionSnapshotView> Factions { get; init; } = Array.Empty<FactionSnapshotView>();
     public IReadOnlyList<CaravanSnapshotView> Caravans { get; init; } = Array.Empty<CaravanSnapshotView>();
     public IReadOnlyList<string> RecentEvents { get; init; } = Array.Empty<string>();
 
-    public static EcosystemSnapshot FromEngine(StrategicSimulationEngine engine, bool enableMapMarkers)
+    public static EcosystemSnapshot FromEngine(StrategicSimulationEngine engine)
     {
         var state = engine.State;
         var towns = new List<TownSnapshotView>(state.Towns.Count);
@@ -61,9 +60,11 @@ public sealed class EcosystemSnapshot
                 f.VassalFactionIds.Count));
         }
 
+        // Only expose live in-flight caravans (fixes M3)
         var caravans = new List<CaravanSnapshotView>(state.ActiveCaravans.Count);
         foreach (var c in state.ActiveCaravans)
         {
+            if (c.IsIntercepted || c.IsCompleted) continue;
             caravans.Add(new CaravanSnapshotView(
                 c.OrderId,
                 c.OriginTownId,
@@ -78,19 +79,54 @@ public sealed class EcosystemSnapshot
         for (int i = start; i < state.RecentEvents.Count; i++)
         {
             var e = state.RecentEvents[i];
-            events.Add($"[T{e.Tick}] {e.Summary}");
+            events.Add($"[#{e.Sequence}][T{e.Tick}] {e.Summary}");
         }
 
         return new EcosystemSnapshot
         {
             StrategicTick = state.StrategicTick,
             Summary = engine.BuildStatusSummary(),
-            EnableMapMarkers = enableMapMarkers,
             Towns = towns,
             Factions = factions,
             Caravans = caravans,
             RecentEvents = events
         };
+    }
+}
+
+/// <summary>
+/// Lock-free immutable telemetry snapshot for Dialogue Conditions (fixes C1).
+/// Safe to read from both tick thread and host-thread UI dialogue previews.
+/// </summary>
+public sealed record DialogueReadout(
+    ulong StrategicTick,
+    bool AnyTownShortage,
+    double MaxFactionDesperation)
+{
+    public static readonly DialogueReadout Empty = new(0, false, 0.0);
+
+    public static DialogueReadout FromState(StrategicWorldState state)
+    {
+        bool anyShortage = false;
+        foreach (var t in state.Towns.Values)
+        {
+            if (!t.IsRazed && (t.HasShortage(CommodityCategory.Food) || t.HasShortage(CommodityCategory.Medical)))
+            {
+                anyShortage = true;
+                break;
+            }
+        }
+
+        double maxDesp = 0.0;
+        foreach (var f in state.Factions.Values)
+        {
+            if (!f.IsEradicated && f.DesperationIndex > maxDesp)
+            {
+                maxDesp = f.DesperationIndex;
+            }
+        }
+
+        return new DialogueReadout(state.StrategicTick, anyShortage, maxDesp);
     }
 }
 

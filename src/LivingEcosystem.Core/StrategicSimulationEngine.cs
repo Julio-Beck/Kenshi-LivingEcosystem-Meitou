@@ -84,8 +84,11 @@ public sealed class StrategicSimulationEngine
         int activeWars = 0;
         foreach (var f in State.Factions.Values)
         {
-            if (!f.IsEradicated) aliveFactions++;
-            activeWars += f.ActiveWars.Count;
+            if (!f.IsEradicated)
+            {
+                aliveFactions++;
+                activeWars += f.ActiveWars.Count;
+            }
         }
         int intactTowns = 0;
         int shortageTowns = 0;

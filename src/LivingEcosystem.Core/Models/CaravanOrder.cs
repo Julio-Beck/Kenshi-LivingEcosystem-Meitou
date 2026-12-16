@@ -36,6 +36,7 @@ public sealed class CaravanOrder
 }
 
 public sealed record EcosystemEvent(
+    long Sequence,
     ulong Tick,
     EcosystemEventKind Kind,
     string PrimaryId,

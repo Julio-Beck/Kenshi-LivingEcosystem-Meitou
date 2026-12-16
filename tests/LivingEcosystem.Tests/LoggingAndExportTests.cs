@@ -92,4 +92,38 @@ public sealed class LoggingAndExportTests
         Assert.Equal(0, silentLogger.Count);
         Assert.Equal(engineVerbose.State.ComputeHash(), engineSilent.State.ComputeHash());
     }
+
+    [Fact]
+    public async Task ConcurrentLogging_WithRingBufferEviction_IsThreadSafeAndOrdered()
+    {
+        var logger = new EcosystemLogger
+        {
+            Enabled = true,
+            MinimumLevel = LogLevel.Debug,
+            MaxEntries = 200,
+            MirrorToHostLog = false
+        };
+
+        var tasks = new Task[8];
+        for (int t = 0; t < tasks.Length; t++)
+        {
+            int workerId = t;
+            tasks[t] = Task.Run(() =>
+            {
+                for (int i = 0; i < 250; i++)
+                {
+                    logger.Info((ulong)i, LogSegment.Core, $"Worker{workerId}", $"Message {i}", $"Ret={i}");
+                }
+            });
+        }
+
+        await Task.WhenAll(tasks);
+
+        var snap = logger.Snapshot();
+        Assert.Equal(200, snap.Count);
+        for (int i = 1; i < snap.Count; i++)
+        {
+            Assert.True(snap[i].Sequence > snap[i - 1].Sequence);
+        }
+    }
 }

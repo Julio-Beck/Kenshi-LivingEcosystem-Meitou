@@ -28,6 +28,7 @@ public sealed class StrategicAiEngine
 
     /// <summary>
     /// Section 4.1.1 - 4.1.8: Computes Desperation Index and activates trait-specific survival measures.
+    /// Fixes M3: Real StrategicRetreat evacuation, grounded DesperateMercantilism, and immediate sabotage cleanup.
     /// </summary>
     private static void TickDesperationAndCrisis(StrategicWorldState state, FactionState faction, EcosystemLogger? logger)
     {
@@ -74,17 +75,20 @@ public sealed class StrategicAiEngine
 
         if (faction.DesperationIndex >= 65.0)
         {
-            // 4.1.2 Strategic Retreat & Scorched Earth
+            // 4.1.2 Strategic Retreat & Scorched Earth: evacuate besieged outposts to capital
             measures |= CrisisMeasures.StrategicRetreat;
-            // 4.1.7 Desperate Mercantilism & Contraband
+            ExecuteStrategicRetreat(state, faction, logger);
+
+            // 4.1.7 Desperate Mercantilism & Contraband: liquidate town luxury/weapons stockpile (grounded cost)
             measures |= CrisisMeasures.DesperateMercantilism;
-            faction.Cats += 3_500;
+            ExecuteDesperateMercantilism(state, faction);
+
             // 4.1.8 Mercenaries & Rebels
             measures |= CrisisMeasures.MercenariesAndRebels;
             if (faction.Cats >= 8_000)
             {
                 faction.Cats -= 8_000;
-                faction.Manpower += 18; // Hired mercenary defense squad
+                faction.Manpower += 18;
             }
         }
 
@@ -97,9 +101,58 @@ public sealed class StrategicAiEngine
         }
     }
 
+    private static void ExecuteStrategicRetreat(StrategicWorldState state, FactionState faction, EcosystemLogger? logger)
+    {
+        var towns = state.GetTownsOwnedBy(faction.FactionId);
+        if (towns.Count <= 1) return;
+
+        TownState? capital = towns.Find(t => t.IsCapital);
+        if (capital is null) return;
+
+        foreach (var outpost in towns)
+        {
+            if (outpost.IsCapital || !outpost.IsUnderSiege) continue;
+            if (outpost.GarrisonStrength > 20) continue;
+
+            // Evacuate remaining food & half the garrison to reinforce the capital
+            double evacFood = outpost.GetStockpile(CommodityCategory.Food) * 0.5;
+            if (evacFood > 1.0)
+            {
+                outpost.AddStockpile(CommodityCategory.Food, -evacFood);
+                capital.AddStockpile(CommodityCategory.Food, evacFood);
+            }
+            int evacTroops = Math.Max(0, outpost.GarrisonStrength / 2);
+            if (evacTroops > 0)
+            {
+                outpost.GarrisonStrength -= evacTroops;
+                capital.GarrisonStrength = Math.Min(capital.GarrisonMax, capital.GarrisonStrength + evacTroops);
+                logger?.Info(state.StrategicTick, LogSegment.StrategicAi, "StrategicRetreat",
+                    $"{faction.Name} evacuated {evacTroops} troops and {evacFood:F0} food from {outpost.Name} to {capital.Name}",
+                    $"CapitalGarrison={capital.GarrisonStrength}");
+            }
+        }
+    }
+
+    private static void ExecuteDesperateMercantilism(StrategicWorldState state, FactionState faction)
+    {
+        // Only raise emergency Cats by liquidating real town stockpiles and raising unrest (no infinite money printer)
+        if (faction.Cats >= 25_000) return;
+
+        foreach (var town in state.GetTownsOwnedBy(faction.FactionId))
+        {
+            double sold = Math.Min(15.0, town.GetStockpile(CommodityCategory.LuxuryContraband));
+            if (sold >= 2.0)
+            {
+                town.AddStockpile(CommodityCategory.LuxuryContraband, -sold);
+                town.Unrest = Math.Min(100.0, town.Unrest + 2.0);
+                faction.Cats += (long)(sold * 180.0);
+                break;
+            }
+        }
+    }
+
     private static void ExecuteAsymmetricSabotage(StrategicWorldState state, FactionState desperateFaction, EcosystemLogger? logger)
     {
-        // Intercept an enemy food caravan if one is in flight (Section 4.1.3)
         for (int i = 0; i < state.ActiveCaravans.Count; i++)
         {
             var caravan = state.ActiveCaravans[i];
@@ -111,10 +164,11 @@ public sealed class StrategicAiEngine
             double roll = DeterministicRng.NextDouble(state.WorldSeed, state.StrategicTick, "sabotage", (ulong)caravan.OrderId);
             if (roll < 0.35)
             {
-                EconomyEngine.InterceptCaravan(state, caravan.OrderId, $"Sabotage by {desperateFaction.Name}", logger);
+                long orderId = caravan.OrderId;
+                EconomyEngine.InterceptCaravan(state, orderId, $"Sabotage by {desperateFaction.Name}", logger, removeImmediately: true);
                 string msg = $"{desperateFaction.Name} sabotage squad ambushed food caravan bound for {dest.Name}!";
                 state.EmitEvent(EcosystemEventKind.SabotageLaunched, desperateFaction.FactionId, dest.TownId, msg);
-                logger?.Info(state.StrategicTick, LogSegment.StrategicAi, "AsymmetricSabotage", msg, $"OrderId={caravan.OrderId}, Roll={roll:F2}");
+                logger?.Info(state.StrategicTick, LogSegment.StrategicAi, "AsymmetricSabotage", msg, $"OrderId={orderId}, Roll={roll:F2}");
                 break;
             }
         }
@@ -128,7 +182,6 @@ public sealed class StrategicAiEngine
     {
         var towns = state.GetTownsOwnedBy(faction.FactionId);
 
-        // 4.2.1 Invest surplus treasury into internal infrastructure & Specialist/Masterwork quality
         foreach (var town in towns)
         {
             if (faction.Cats >= 25_000 && town.InfrastructureLevel < 5)
@@ -148,7 +201,6 @@ public sealed class StrategicAiEngine
             }
         }
 
-        // 4.2.3 Peaceful, Not Submissive: handle provocations / active wars
         if (faction.ActiveWars.Count > 0)
         {
             double myPower = state.ComputeMilitaryPower(faction);
@@ -160,9 +212,6 @@ public sealed class StrategicAiEngine
         }
     }
 
-    /// <summary>
-    /// Section 4.2.3: Surgical Punitive Expedition (if stronger) or Trade Sanctions (if outnumbered).
-    /// </summary>
     public static void RespondToProvocation(StrategicWorldState state, FactionState tallFaction, FactionState aggressor, double? cachedPower = null, EcosystemLogger? logger = null)
     {
         double myPower = cachedPower ?? state.ComputeMilitaryPower(tallFaction);
@@ -170,7 +219,6 @@ public sealed class StrategicAiEngine
 
         if (myPower >= enemyPower * 0.9)
         {
-            // Surgical punitive strike against an aggressor outpost (demilitarize, do not annex)
             var enemyTowns = state.GetTownsOwnedBy(aggressor.FactionId);
             if (enemyTowns.Count > 0)
             {
@@ -179,7 +227,6 @@ public sealed class StrategicAiEngine
                 target.GarrisonStrength -= damage;
                 tallFaction.Supplies = Math.Max(0.0, tallFaction.Supplies - 20.0);
 
-                // Force truce after surgical strike
                 FactionState.RemoveSorted(tallFaction.ActiveWars, aggressor.FactionId);
                 FactionState.RemoveSorted(aggressor.ActiveWars, tallFaction.FactionId);
 
@@ -190,7 +237,6 @@ public sealed class StrategicAiEngine
         }
         else
         {
-            // Aggressor too large for open war: impose trade sanctions & fortify defense
             if (!tallFaction.HasSanctionAgainst(aggressor.FactionId))
             {
                 FactionState.AddSortedUnique(tallFaction.TradeSanctionsAgainst, aggressor.FactionId);

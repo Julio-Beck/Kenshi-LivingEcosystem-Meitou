@@ -49,6 +49,7 @@ Kenshi/mods/LivingEcosystem/
    - `le-war holy_nation united_cities` — declara guerra
    - `le-vassal player tech_hunters pragmatic` — vassalagem pragmática
    - `le-vassal united_cities flotsam_ninjas` — força submissão (ativa Falsa Submissão!)
+   - `le-vassal-policy flotsam_ninjas hostages 2` — configura reféns, guarnição (`garrison on`) ou alívio fiscal (`taxrelief on`)
    - `le-inspect united_cities flotsam_ninjas` — contraespionagem contra complô clandestino
    - `le-intercept 1` — simula interceptação de caravana ativa
 

@@ -57,7 +57,7 @@ public sealed class TownState
             <= 0.10 => 2.6,
             <= 0.35 => 1.8 + (0.35 - ratio) * 3.2,
             <= 1.00 => 1.0 + (1.0 - ratio) * 1.23,
-            <= 2.00 => 1.0 - (ratio - 1.0) * 0.35,
+            <= 2.00 => 1.0 - (ratio - 1.0) * 0.45,
             _ => 0.55
         };
 
@@ -82,6 +82,8 @@ public sealed class TownState
         h.Add(TownId);
         h.Add(OwnerFactionId);
         h.Add(OriginalCultureFactionId);
+        h.Add((double)X);
+        h.Add((double)Z);
         h.Add(IsCapital);
         h.Add(IsRazed);
         h.Add(IsUnderSiege);

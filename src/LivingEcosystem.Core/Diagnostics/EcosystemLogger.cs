@@ -47,20 +47,61 @@ public sealed record LogEntry(
 
 /// <summary>
 /// Thread-safe, deterministic-safe structured logger with per-segment toggles,
-/// level filtering, ring buffer, live host sink (Meitou log.txt), and TXT/JSON/CSV export.
+/// level filtering, O(1) ring queue, live host sink (Meitou log.txt), and TXT/JSON/CSV export.
 /// Never enters StateHasher so toggling logging never breaks MeitouClient determinism.
 /// </summary>
 public sealed class EcosystemLogger
 {
     private readonly object _gate = new();
-    private readonly List<LogEntry> _entries = new();
+    private readonly Queue<LogEntry> _entries = new();
     private long _sequence;
 
-    public bool Enabled { get; set; } = true;
-    public LogLevel MinimumLevel { get; set; } = LogLevel.Info;
-    public LogSegment EnabledSegments { get; set; } = LogSegment.All;
-    public int MaxEntries { get; set; } = 5000;
-    public bool MirrorToHostLog { get; set; } = true;
+    private volatile bool _enabled = true;
+    private volatile int _minimumLevel = (int)LogLevel.Info;
+    private volatile uint _enabledSegments = (uint)LogSegment.All;
+    private volatile bool _mirrorToHostLog = true;
+    private volatile int _maxEntries = 5000;
+
+    public bool Enabled
+    {
+        get => _enabled;
+        set => _enabled = value;
+    }
+
+    public LogLevel MinimumLevel
+    {
+        get => (LogLevel)_minimumLevel;
+        set => _minimumLevel = (int)value;
+    }
+
+    public LogSegment EnabledSegments
+    {
+        get => (LogSegment)_enabledSegments;
+        set => _enabledSegments = (uint)value;
+    }
+
+    public int MaxEntries
+    {
+        get => _maxEntries;
+        set
+        {
+            int clamped = Math.Max(16, value);
+            lock (_gate)
+            {
+                _maxEntries = clamped;
+                while (_entries.Count > clamped)
+                {
+                    _entries.Dequeue();
+                }
+            }
+        }
+    }
+
+    public bool MirrorToHostLog
+    {
+        get => _mirrorToHostLog;
+        set => _mirrorToHostLog = value;
+    }
 
     /// <summary>Optional host sink (e.g. MeitouClient's ModContext.Log).</summary>
     public Action<string>? HostSink { get; set; }
@@ -72,17 +113,17 @@ public sealed class EcosystemLogger
 
     public bool IsEnabled(LogSegment segment, LogLevel level)
     {
-        if (!Enabled) return false;
-        if (level < MinimumLevel) return false;
-        return (EnabledSegments & segment) != 0;
+        if (!_enabled) return false;
+        if ((int)level < _minimumLevel) return false;
+        return (_enabledSegments & (uint)segment) != 0;
     }
 
     public void SetSegmentEnabled(LogSegment segment, bool enabled)
     {
         lock (_gate)
         {
-            if (enabled) EnabledSegments |= segment;
-            else EnabledSegments &= ~segment;
+            if (enabled) _enabledSegments |= (uint)segment;
+            else _enabledSegments &= ~(uint)segment;
         }
     }
 
@@ -114,15 +155,15 @@ public sealed class EcosystemLogger
                 returnValue,
                 errorDetail);
 
-            _entries.Add(entry);
-            if (_entries.Count > MaxEntries)
+            _entries.Enqueue(entry);
+            int limit = _maxEntries;
+            while (_entries.Count > limit)
             {
-                int excess = _entries.Count - MaxEntries;
-                _entries.RemoveRange(0, excess);
+                _entries.Dequeue();
             }
 
             sink = HostSink;
-            mirror = MirrorToHostLog;
+            mirror = _mirrorToHostLog;
         }
 
         if (mirror && sink is not null)

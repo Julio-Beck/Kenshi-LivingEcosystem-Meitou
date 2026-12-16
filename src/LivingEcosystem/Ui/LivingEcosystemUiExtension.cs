@@ -7,18 +7,20 @@ namespace LivingEcosystem.Ui;
 
 /// <summary>
 /// Layer 3 (UI & World Feedback): Exposes geopolitical map markers and tooltips
-/// on the Overview World Map using the immutable EcosystemSnapshot.
+/// on the Overview World Map using the immutable EcosystemSnapshot and thread-safe UI prefs.
 /// </summary>
 public sealed class LivingEcosystemUiExtension : IUiExtension
 {
     private readonly EcosystemLogger _logger;
+    private readonly LivingEcosystemUiPreferences _uiPrefs;
     private ulong _lastLoggedMarkerTick = ulong.MaxValue;
 
     public string Id => "living_ecosystem_ui";
 
-    public LivingEcosystemUiExtension(EcosystemLogger logger)
+    public LivingEcosystemUiExtension(EcosystemLogger logger, LivingEcosystemUiPreferences uiPrefs)
     {
         _logger = logger;
+        _uiPrefs = uiPrefs;
     }
 
     public void Register(UiRegistration registration)
@@ -27,8 +29,13 @@ public sealed class LivingEcosystemUiExtension : IUiExtension
         {
             try
             {
+                if (!_uiPrefs.EnableMapMarkers)
+                {
+                    return Array.Empty<UiMapMarker>();
+                }
+
                 var snap = ctx.Snapshot.Extra<EcosystemSnapshot>();
-                if (snap is null || !snap.EnableMapMarkers)
+                if (snap is null)
                 {
                     return Array.Empty<UiMapMarker>();
                 }
@@ -71,7 +78,6 @@ public sealed class LivingEcosystemUiExtension : IUiExtension
                         Scale: 0.9f));
                 }
 
-                // Log once per strategic tick change when UI logging is enabled (avoid per-frame spam)
                 if (_lastLoggedMarkerTick != snap.StrategicTick)
                 {
                     _lastLoggedMarkerTick = snap.StrategicTick;

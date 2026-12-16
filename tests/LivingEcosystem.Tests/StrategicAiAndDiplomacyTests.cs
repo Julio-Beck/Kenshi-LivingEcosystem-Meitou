@@ -78,11 +78,15 @@ public sealed class StrategicAiAndDiplomacyTests
         Assert.True(DiplomacyEngine.InspectVassalForPlot(state, "united_cities", "flotsam_ninjas"));
         Assert.True(flotsam.PlotUncoveredByOverlord);
 
-        // Put UC at war (vulnerable window) and let plot reach 100% with no hostages -> Coordinated Coup!
+        // Put UC at war (vulnerable window) and let plot progress with no hostages:
+        // Because the plot was uncovered (M4), 10 ticks is no longer enough to trigger the coup.
         engine.DeclareWar("united_cities", "holy_nation");
         flotsam.PoliticalHostagesHeldByOverlord = 0;
-        for (int i = 0; i < 12; i++) engine.StepStrategicTick();
+        for (int i = 0; i < 10; i++) engine.StepStrategicTick();
+        Assert.DoesNotContain(state.RecentEvents, e => e.Kind == EcosystemEventKind.CoordinatedCoup && e.PrimaryId == "flotsam_ninjas");
 
+        // Continuing without hostages eventually allows the delayed coup to fire
+        for (int i = 0; i < 8; i++) engine.StepStrategicTick();
         Assert.Contains(state.RecentEvents, e => e.Kind == EcosystemEventKind.CoordinatedCoup && e.PrimaryId == "flotsam_ninjas");
         Assert.Null(flotsam.OverlordFactionId);
         Assert.True(flotsam.IsAtWarWith("united_cities"));

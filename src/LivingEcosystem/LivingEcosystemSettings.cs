@@ -3,6 +3,27 @@ using Meitou.Modding;
 
 namespace LivingEcosystem;
 
+/// <summary>
+/// Thread-safe holder for UI/HUD-only preferences so toggling visuals never enters StateHasher (fixes C2).
+/// </summary>
+public sealed class LivingEcosystemUiPreferences
+{
+    private volatile bool _enableMapMarkers = true;
+    private volatile bool _postMajorEvents = true;
+
+    public bool EnableMapMarkers
+    {
+        get => _enableMapMarkers;
+        set => _enableMapMarkers = value;
+    }
+
+    public bool PostMajorEvents
+    {
+        get => _postMajorEvents;
+        set => _postMajorEvents = value;
+    }
+}
+
 public sealed class LivingEcosystemSettings
 {
     [Setting("Strategic tick interval (SlowWorld ticks)", Min = 1, Max = 120, Step = 1)]
@@ -76,11 +97,39 @@ public sealed class LivingEcosystemSettings
         return mask;
     }
 
-    public void ApplyTo(EcosystemLogger logger)
+    public void ApplyTo(EcosystemLogger logger, LivingEcosystemUiPreferences? uiPrefs = null)
     {
         logger.Enabled = EnableLogging;
         logger.MinimumLevel = MinimumLogLevel;
         logger.MirrorToHostLog = MirrorToMeitouLog;
         logger.EnabledSegments = BuildSegmentMask();
+
+        if (uiPrefs is not null)
+        {
+            uiPrefs.EnableMapMarkers = EnableMapMarkers;
+            uiPrefs.PostMajorEvents = PostMajorEvents;
+        }
+    }
+
+    /// <summary>
+    /// Synchronizes settings properties back from logger after console/F10 commands (fixes B1).
+    /// </summary>
+    public void SyncFromLogger(EcosystemLogger logger)
+    {
+        EnableLogging = logger.Enabled;
+        MinimumLogLevel = logger.MinimumLevel;
+        MirrorToMeitouLog = logger.MirrorToHostLog;
+
+        var mask = logger.EnabledSegments;
+        LogCore = (mask & LogSegment.Core) != 0;
+        LogEconomy = (mask & LogSegment.Economy) != 0;
+        LogWar = (mask & LogSegment.War) != 0;
+        LogStrategicAi = (mask & LogSegment.StrategicAi) != 0;
+        LogDiplomacy = (mask & LogSegment.Diplomacy) != 0;
+        LogSaveLoad = (mask & LogSegment.SaveLoad) != 0;
+        LogBridge = (mask & LogSegment.Bridge) != 0;
+        LogCommands = (mask & LogSegment.Commands) != 0;
+        LogDialogue = (mask & LogSegment.Dialogue) != 0;
+        LogUi = (mask & LogSegment.Ui) != 0;
     }
 }
