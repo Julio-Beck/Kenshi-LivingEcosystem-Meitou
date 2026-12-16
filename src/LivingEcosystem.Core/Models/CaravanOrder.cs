@@ -18,7 +18,7 @@ public sealed class CaravanOrder
     public bool IsCompleted { get; set; }
     public string LinkedPlatoonTag { get; set; } = string.Empty;
 
-    public void Hash(IEcosystemHasher h)
+    public void Hash<THasher>(ref THasher h) where THasher : IEcosystemHasher
     {
         h.Add(OrderId);
         h.Add(FactionId);

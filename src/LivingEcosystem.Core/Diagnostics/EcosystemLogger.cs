@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -46,20 +48,68 @@ public sealed record LogEntry(
     string? ErrorDetail = null);
 
 /// <summary>
+/// Zero-allocation interpolated string handler for EcosystemLogger (fixes FPS-3).
+/// When logging (or the target segment/level) is disabled, C# skips all string formatting and allocates 0 bytes.
+/// </summary>
+[InterpolatedStringHandler]
+public ref struct EcosystemLogStringHandler
+{
+    private DefaultInterpolatedStringHandler _inner;
+    private readonly bool _enabled;
+
+    public bool IsEnabled => _enabled;
+
+    public EcosystemLogStringHandler(
+        int literalLength,
+        int formattedCount,
+        EcosystemLogger logger,
+        LogSegment segment,
+        out bool shouldAppend)
+    {
+        _enabled = logger.IsEnabled(segment, LogLevel.Debug);
+        shouldAppend = _enabled;
+        _inner = _enabled ? new DefaultInterpolatedStringHandler(literalLength, formattedCount) : default;
+    }
+
+    public void AppendLiteral(string value)
+    {
+        if (_enabled) _inner.AppendLiteral(value);
+    }
+
+    public void AppendFormatted<T>(T value)
+    {
+        if (_enabled) _inner.AppendFormatted(value);
+    }
+
+    public void AppendFormatted<T>(T value, string? format)
+    {
+        if (_enabled) _inner.AppendFormatted(value, format);
+    }
+
+    public string ToStringAndClear() => _enabled ? _inner.ToStringAndClear() : string.Empty;
+}
+
+/// <summary>
 /// Thread-safe, deterministic-safe structured logger with per-segment toggles,
-/// level filtering, O(1) ring queue, live host sink (Meitou log.txt), and TXT/JSON/CSV export.
+/// level filtering, O(1) ring queue, zero-alloc disabled path (FPS-3),
+/// non-blocking deferred host-sink draining (FPS-4), and TXT/JSON/CSV export.
 /// Never enters StateHasher so toggling logging never breaks MeitouClient determinism.
 /// </summary>
 public sealed class EcosystemLogger
 {
+    private const int MaxDeferredHostLines = 512;
+
     private readonly object _gate = new();
     private readonly Queue<LogEntry> _entries = new();
+    private readonly ConcurrentQueue<string> _deferredHostLines = new();
+    private int _deferredHostCount;
     private long _sequence;
 
     private volatile bool _enabled = true;
     private volatile int _minimumLevel = (int)LogLevel.Info;
     private volatile uint _enabledSegments = (uint)LogSegment.All;
     private volatile bool _mirrorToHostLog = true;
+    private volatile bool _deferHostSinkToFrame;
     private volatile int _maxEntries = 5000;
 
     public bool Enabled
@@ -109,6 +159,17 @@ public sealed class EcosystemLogger
         set => _mirrorToHostLog = value;
     }
 
+    /// <summary>
+    /// When true (default in MeitouClient), HostSink lines for non-Error entries are queued lock-free
+    /// and drained in batches on the host thread via DrainHostSink() to avoid synchronous disk I/O
+    /// on the simulation tick thread (fixes FPS-4).
+    /// </summary>
+    public bool DeferHostSinkToFrame
+    {
+        get => _deferHostSinkToFrame;
+        set => _deferHostSinkToFrame = value;
+    }
+
     /// <summary>Optional host sink (e.g. MeitouClient's ModContext.Log).</summary>
     public Action<string>? HostSink { get; set; }
 
@@ -117,6 +178,7 @@ public sealed class EcosystemLogger
         get { lock (_gate) return _entries.Count; }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsEnabled(LogSegment segment, LogLevel level)
     {
         if (!_enabled) return false;
@@ -174,19 +236,80 @@ public sealed class EcosystemLogger
 
         if (mirror && sink is not null)
         {
-            try
+            string formatted = FormatLine(entry);
+            if (_deferHostSinkToFrame && level != LogLevel.Error)
             {
-                sink(FormatLine(entry));
+                if (Interlocked.Increment(ref _deferredHostCount) <= MaxDeferredHostLines)
+                {
+                    _deferredHostLines.Enqueue(formatted);
+                }
+                else
+                {
+                    Interlocked.Decrement(ref _deferredHostCount);
+                }
             }
-            catch
+            else
             {
-                // Never let logging sink failures interrupt simulation
+                try
+                {
+                    sink(formatted);
+                }
+                catch
+                {
+                    // Never let logging sink failures interrupt simulation
+                }
             }
         }
     }
 
+    /// <summary>
+    /// Drains up to maxLines deferred log lines to HostSink on the host thread (fixes FPS-4).
+    /// Zero allocations when empty.
+    /// </summary>
+    public int DrainHostSink(int maxLines = 16)
+    {
+        if (Volatile.Read(ref _deferredHostCount) <= 0) return 0;
+        var sink = HostSink;
+        if (sink is null)
+        {
+            while (_deferredHostLines.TryDequeue(out _))
+            {
+                Interlocked.Decrement(ref _deferredHostCount);
+            }
+            return 0;
+        }
+
+        int drained = 0;
+        while (drained < maxLines && _deferredHostLines.TryDequeue(out var line))
+        {
+            Interlocked.Decrement(ref _deferredHostCount);
+            drained++;
+            try
+            {
+                sink(line);
+            }
+            catch
+            {
+                // Keep draining safely
+            }
+        }
+        return drained;
+    }
+
     public void Debug(ulong tick, LogSegment seg, string op, string msg, string? ret = null)
         => Log(tick, seg, LogLevel.Debug, op, msg, ret);
+
+    public void Debug(
+        ulong tick,
+        LogSegment seg,
+        string op,
+        [InterpolatedStringHandlerArgument("", nameof(seg))] ref EcosystemLogStringHandler msg)
+    {
+        if (msg.IsEnabled)
+        {
+            Log(tick, seg, LogLevel.Debug, op, msg.ToStringAndClear());
+        }
+    }
 
     public void Info(ulong tick, LogSegment seg, string op, string msg, string? ret = null)
         => Log(tick, seg, LogLevel.Info, op, msg, ret);

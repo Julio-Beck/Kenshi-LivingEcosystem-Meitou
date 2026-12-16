@@ -88,15 +88,21 @@ public sealed class LivingEcosystemMod : IMod
         // 4. Register Layer 3 UI Extension (Geopolitical Map Markers & Tooltips)
         c.AddUi(new LivingEcosystemUiExtension(logger, uiPrefs));
 
-        // 5. Client-side HUD notifications on host thread via AddFrame (fixes M1: 100% deterministic!)
+        // 5. Client-side HUD notifications + deferred log.txt drain on host thread (fixes M1, FPS-4, FPS-5: 0 allocs/frame!)
+        EcosystemSnapshot? lastFrameSnap = null;
         long lastNotifiedSequence = 0;
         ulong lastNotifiedTick = 0;
         c.AddFrame(frame =>
         {
-            var snap = frame.Snapshot?.Extra<EcosystemSnapshot>();
-            if (snap is null || snap.MajorEvents.Count == 0) return;
+            // Drain deferred log lines in small batches on host thread (never blocks simulation tick thread, FPS-4)
+            logger.DrainHostSink(maxLines: 16);
 
-            // Reset sequence tracker if a new/earlier world or save was loaded
+            var snap = frame.Snapshot?.Extra<EcosystemSnapshot>();
+            if (snap is null || ReferenceEquals(snap, lastFrameSnap)) return;
+            lastFrameSnap = snap;
+
+            if (snap.MajorEvents.Count == 0) return;
+
             if (snap.StrategicTick < lastNotifiedTick)
             {
                 lastNotifiedSequence = snap.MajorEvents[^1].Sequence;
@@ -125,8 +131,11 @@ public sealed class LivingEcosystemMod : IMod
                 ? sys.CurrentDialogueReadout
                 : DialogueReadout.Empty;
             bool result = check.Matches(readout.AnyTownShortage);
-            logger.Debug(readout.StrategicTick, LogSegment.Dialogue, "Condition.1100",
-                $"Checked AnyTownShortage={readout.AnyTownShortage}", $"Matches={result}");
+            if (logger.IsEnabled(LogSegment.Dialogue, LogLevel.Debug))
+            {
+                logger.Debug(readout.StrategicTick, LogSegment.Dialogue, "Condition.1100",
+                    $"Checked AnyTownShortage={readout.AnyTownShortage}", $"Matches={result}");
+            }
             return result;
         });
 
@@ -136,8 +145,11 @@ public sealed class LivingEcosystemMod : IMod
                 ? sys.CurrentDialogueReadout
                 : DialogueReadout.Empty;
             bool result = check.Compare(readout.MaxFactionDesperation);
-            logger.Debug(readout.StrategicTick, LogSegment.Dialogue, "Condition.1101",
-                $"Checked MaxFactionDesperation={readout.MaxFactionDesperation:F1}", $"Compare={result}");
+            if (logger.IsEnabled(LogSegment.Dialogue, LogLevel.Debug))
+            {
+                logger.Debug(readout.StrategicTick, LogSegment.Dialogue, "Condition.1101",
+                    $"Checked MaxFactionDesperation={readout.MaxFactionDesperation:F1}", $"Compare={result}");
+            }
             return result;
         });
 
@@ -386,6 +398,8 @@ public sealed class LivingEcosystemMod : IMod
         });
 
         logger.Info(0, LogSegment.Core, "Initialize", "LivingEcosystem initialization complete.");
+        // Defer non-Error log.txt writes to AddFrame on host thread after startup (fixes FPS-4)
+        logger.DeferHostSinkToFrame = true;
     }
 
     /// <summary>

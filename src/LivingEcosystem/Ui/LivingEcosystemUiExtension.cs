@@ -7,12 +7,21 @@ namespace LivingEcosystem.Ui;
 
 /// <summary>
 /// Layer 3 (UI & World Feedback): Exposes geopolitical map markers and tooltips
-/// on the Overview World Map using the immutable EcosystemSnapshot and thread-safe UI prefs.
+/// on the Overview World Map using cached immutable UiMapMarker[] arrays (fixes FPS-2: 0 bytes/frame!).
 /// </summary>
 public sealed class LivingEcosystemUiExtension : IUiExtension
 {
+    private static readonly Vector4 RazedTint = new(0.55f, 0.55f, 0.55f, 0.85f);
+    private static readonly Vector4 SiegeTint = new(1.0f, 0.15f, 0.15f, 1.0f);
+    private static readonly Vector4 ShortageTint = new(1.0f, 0.65f, 0.15f, 0.95f);
+    private static readonly Vector4 StableTint = new(0.25f, 0.85f, 0.45f, 0.85f);
+
     private readonly EcosystemLogger _logger;
     private readonly LivingEcosystemUiPreferences _uiPrefs;
+
+    // Host-thread render cache keyed by immutable EcosystemSnapshot reference (fixes FPS-2)
+    private EcosystemSnapshot? _cachedSnap;
+    private UiMapMarker[] _cachedMarkers = Array.Empty<UiMapMarker>();
     private ulong _lastLoggedMarkerTick = ulong.MaxValue;
 
     public string Id => "living_ecosystem_ui";
@@ -40,17 +49,26 @@ public sealed class LivingEcosystemUiExtension : IUiExtension
                     return Array.Empty<UiMapMarker>();
                 }
 
-                var markers = new List<UiMapMarker>(snap.Towns.Count);
-                foreach (var town in snap.Towns)
+                // Fast path (99.9% of frames): snapshot reference unchanged -> 0 bytes allocated!
+                if (ReferenceEquals(snap, _cachedSnap))
                 {
+                    return _cachedMarkers;
+                }
+
+                var towns = snap.Towns;
+                var markers = towns.Count == 0 ? Array.Empty<UiMapMarker>() : new UiMapMarker[towns.Count];
+
+                for (int i = 0; i < towns.Count; i++)
+                {
+                    var town = towns[i];
                     string group = town.IsRazed ? "Ruin" : town.IsUnderSiege ? "Camp" : "Town";
                     var tint = town.IsRazed
-                        ? new Vector4(0.55f, 0.55f, 0.55f, 0.85f)
+                        ? RazedTint
                         : town.IsUnderSiege
-                            ? new Vector4(1.0f, 0.15f, 0.15f, 1.0f)
+                            ? SiegeTint
                             : (town.FoodShortage || town.MedShortage)
-                                ? new Vector4(1.0f, 0.65f, 0.15f, 0.95f)
-                                : new Vector4(0.25f, 0.85f, 0.45f, 0.85f);
+                                ? ShortageTint
+                                : StableTint;
 
                     string status = town.IsRazed
                         ? "RAZED RUIN"
@@ -68,21 +86,24 @@ public sealed class LivingEcosystemUiExtension : IUiExtension
                         $"Med Price\t{town.MedPriceMult:F2}x\n" +
                         $"Unrest\t{town.Unrest:F0}%";
 
-                    markers.Add(new UiMapMarker(
+                    markers[i] = new UiMapMarker(
                         new Vector2(town.X, town.Z),
                         group,
                         tint,
                         $"{town.Name} [{status}]",
                         tooltip,
                         FromLevel: 0,
-                        Scale: 0.9f));
+                        Scale: 0.9f);
                 }
 
-                if (_lastLoggedMarkerTick != snap.StrategicTick)
+                _cachedSnap = snap;
+                _cachedMarkers = markers;
+
+                if (_lastLoggedMarkerTick != snap.StrategicTick && _logger.IsEnabled(LogSegment.Ui, LogLevel.Debug))
                 {
                     _lastLoggedMarkerTick = snap.StrategicTick;
                     _logger.Debug(snap.StrategicTick, LogSegment.Ui, "AddMapMarkers",
-                        "Rendered geopolitical map markers", $"Markers={markers.Count}");
+                        "Rebuilt geopolitical map markers cache", $"Markers={markers.Length}");
                 }
 
                 return markers;

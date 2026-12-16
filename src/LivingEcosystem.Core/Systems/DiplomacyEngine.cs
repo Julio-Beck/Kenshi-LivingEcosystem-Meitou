@@ -24,7 +24,7 @@ public sealed class DiplomacyEngine
         foreach (var faction in state.Factions.Values)
         {
             if (faction.IsEradicated) continue;
-            int ownedTowns = state.GetTownsOwnedBy(faction.FactionId).Count;
+            int ownedTowns = state.CountTownsOwnedBy(faction.FactionId);
             int totalManaged = ownedTowns + faction.VassalFactionIds.Count * 2;
             int excess = Math.Max(0, totalManaged - faction.GovernanceCap);
             faction.Overextension = Math.Clamp(excess * 15.0, 0.0, 100.0);

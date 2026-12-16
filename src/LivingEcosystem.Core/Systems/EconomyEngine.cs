@@ -13,6 +13,15 @@ public sealed class EconomyEngine
 {
     public const int MaxActiveCaravans = 24;
 
+    private readonly List<TownState>[] _surplusByCommodity =
+    [
+        new List<TownState>(16),
+        new List<TownState>(16),
+        new List<TownState>(16),
+        new List<TownState>(16),
+        new List<TownState>(16)
+    ];
+
     public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
         UpdateTownProductionAndConsumption(state, logger);
@@ -22,15 +31,17 @@ public sealed class EconomyEngine
 
     private static void UpdateTownProductionAndConsumption(StrategicWorldState state, EcosystemLogger? logger)
     {
-        foreach (var town in state.Towns.Values)
+        var towns = state.GetTownsSpan();
+        bool debugEcon = logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Debug);
+
+        for (int tIdx = 0; tIdx < towns.Length; tIdx++)
         {
+            var town = towns[tIdx];
             if (town.IsRazed) continue;
 
             double infraMult = 1.0 + (town.InfrastructureLevel - 1) * 0.25;
-            // Calibrated unrest penalty (floor 0.60) prevents irreversible famine death spiral (fixes A2)
             double unrestPenalty = Math.Clamp(1.0 - (town.Unrest / 250.0), 0.60, 1.0);
 
-            // Production per commodity with upper stockpile cap (fixes A2)
             for (int i = 0; i < TownState.CommodityCount; i++)
             {
                 var cat = (CommodityCategory)i;
@@ -40,8 +51,8 @@ public sealed class EconomyEngine
                 town.SetStockpile(cat, next);
             }
 
-            // Continuous consumption across ALL 5 categories
-            bool ownerAtWar = state.Factions.TryGetValue(town.OwnerFactionId, out var ownerCheck) && ownerCheck.ActiveWars.Count > 0;
+            bool hasOwner = state.Factions.TryGetValue(town.OwnerFactionId, out var owner);
+            bool ownerAtWar = hasOwner && owner!.ActiveWars.Count > 0;
             double foodConsumed = (town.Population * 0.10) + (town.GarrisonStrength * 0.16);
             double medConsumed = (town.Population * 0.03) + (town.GarrisonStrength * (town.IsUnderSiege ? 0.16 : 0.05));
             double matConsumed = town.InfrastructureLevel * 1.5 + (town.IsUnderSiege ? 4.0 : 0.0);
@@ -54,19 +65,21 @@ public sealed class EconomyEngine
             town.AddStockpile(CommodityCategory.WeaponsArmour, -weaponsConsumed);
             town.AddStockpile(CommodityCategory.LuxuryContraband, -luxuryConsumed);
 
-            if (state.Factions.TryGetValue(town.OwnerFactionId, out var owner) && !owner.IsEradicated)
+            if (hasOwner && !owner!.IsEradicated)
             {
                 if (town.HasShortage(CommodityCategory.Food) || town.HasShortage(CommodityCategory.Medical))
                 {
                     town.GarrisonQuality = Math.Clamp(town.GarrisonQuality - 1.5, 10.0, 100.0);
                     town.Unrest = Math.Min(100.0, town.Unrest + 1.2);
-                    logger?.Debug(state.StrategicTick, LogSegment.Economy, "TownShortage",
-                        $"{town.Name} shortage (Food={town.GetStockpile(CommodityCategory.Food):F1}, Med={town.GetStockpile(CommodityCategory.Medical):F1})",
-                        $"FoodMult={town.GetPriceMultiplier(CommodityCategory.Food):F2}x, Quality={town.GarrisonQuality:F1}");
+                    if (debugEcon)
+                    {
+                        logger!.Debug(state.StrategicTick, LogSegment.Economy, "TownShortage",
+                            $"{town.Name} shortage (Food={town.GetStockpile(CommodityCategory.Food):F1}, Med={town.GetStockpile(CommodityCategory.Medical):F1})",
+                            $"FoodMult={town.GetPriceMultiplier(CommodityCategory.Food):F2}x, Quality={town.GarrisonQuality:F1}");
+                    }
                 }
                 else
                 {
-                    // Clamp targetQuality to [10..100]; PlayingTall gets higher baseline ceiling so it doesn't fight StrategicAiEngine (fixes A2 & M4)
                     double baseTarget = 45.0 + (town.InfrastructureLevel * 8.0) + (owner.TechLevel * 5.0) + (owner.HasTrait(FactionTraits.PlayingTall) ? 10.0 : 0.0);
                     double targetQuality = Math.Clamp(baseTarget, 10.0, 100.0);
                     if ((owner.ActiveCrisisMeasures & CrisisMeasures.WarEconomyRationing) != 0)
@@ -75,7 +88,6 @@ public sealed class EconomyEngine
                     }
                     town.GarrisonQuality = Math.Clamp(town.GarrisonQuality + Math.Clamp(targetQuality - town.GarrisonQuality, -2.0, 2.0), 10.0, 100.0);
 
-                    // Steady non-crisis manpower regeneration from well-supplied same-culture towns (fixes A2)
                     bool sameCulture = string.Equals(town.OwnerFactionId, town.OriginalCultureFactionId, StringComparison.Ordinal);
                     if (!town.IsUnderSiege && sameCulture && owner.Manpower < 600)
                     {
@@ -94,7 +106,6 @@ public sealed class EconomyEngine
                     }
 
                     owner.Supplies = Math.Min(5000.0, owner.Supplies + 6.0);
-                    // Fixes A1: TaxReliefActive only exempts tribute to overlord, never cuts the town's own tax revenue
                     long taxIncome = (long)(town.Population * 4);
                     owner.Cats += taxIncome;
                 }
@@ -142,16 +153,19 @@ public sealed class EconomyEngine
     {
         caravan.IsCompleted = true;
 
-        // Fixes A4: If destination was razed in transit, abort delivery with no phantom profit
         if (!state.Towns.TryGetValue(caravan.DestinationTownId, out var dest) || dest.IsRazed)
         {
-            string cancelMsg = $"Caravan #{caravan.OrderId} ({caravan.Commodity}) found {caravan.DestinationTownId} razed; cargo returned with no profit.";
             if (state.Towns.TryGetValue(caravan.OriginTownId, out var origin) && !origin.IsRazed)
             {
                 double cap = Math.Max(300.0, origin.GetDemand(caravan.Commodity) * 4.5);
                 origin.SetStockpile(caravan.Commodity, Math.Min(cap, origin.GetStockpile(caravan.Commodity) + caravan.Quantity * 0.5));
             }
-            logger?.Warn(state.StrategicTick, LogSegment.Economy, "CompleteCaravan", cancelMsg, "Profit=0 (DestinationRazed)");
+            if (logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Warning))
+            {
+                logger.Warn(state.StrategicTick, LogSegment.Economy, "CompleteCaravan",
+                    $"Caravan #{caravan.OrderId} ({caravan.Commodity}) found {caravan.DestinationTownId} razed; cargo returned with no profit.",
+                    "Profit=0 (DestinationRazed)");
+            }
             return;
         }
 
@@ -170,7 +184,10 @@ public sealed class EconomyEngine
 
         string msg = $"Caravan #{caravan.OrderId} ({caravan.Commodity}) delivered {caravan.Quantity:F0} units to {caravan.DestinationTownId}";
         state.EmitEvent(EcosystemEventKind.CaravanArrived, caravan.OriginTownId, caravan.DestinationTownId, msg);
-        logger?.Info(state.StrategicTick, LogSegment.Economy, "CompleteCaravan", msg, $"Profit=+{profitPaid} Cats");
+        if (logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Info))
+        {
+            logger.Info(state.StrategicTick, LogSegment.Economy, "CompleteCaravan", msg, $"Profit=+{profitPaid} Cats");
+        }
     }
 
     public static bool InterceptCaravan(
@@ -180,19 +197,28 @@ public sealed class EconomyEngine
         EcosystemLogger? logger = null,
         bool removeImmediately = false)
     {
-        int index = state.ActiveCaravans.FindIndex(c => c.OrderId == orderId);
+        int index = -1;
+        for (int i = 0; i < state.ActiveCaravans.Count; i++)
+        {
+            if (state.ActiveCaravans[i].OrderId == orderId)
+            {
+                index = i;
+                break;
+            }
+        }
+
         if (index < 0)
         {
-            logger?.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan",
-                $"Caravan #{orderId} not found ({reason})", "false");
+            if (logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Warning))
+                logger.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan", $"Caravan #{orderId} not found ({reason})", "false");
             return false;
         }
 
         var caravan = state.ActiveCaravans[index];
         if (caravan.IsIntercepted || caravan.IsCompleted)
         {
-            logger?.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan",
-                $"Caravan #{orderId} already finished ({reason})", "false");
+            if (logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Warning))
+                logger.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan", $"Caravan #{orderId} already finished ({reason})", "false");
             return false;
         }
 
@@ -212,7 +238,10 @@ public sealed class EconomyEngine
 
         string msg = $"Caravan #{caravan.OrderId} ({caravan.Commodity}) to {caravan.DestinationTownId} intercepted ({reason}); garrison morale dropped!";
         state.EmitEvent(EcosystemEventKind.CaravanIntercepted, caravan.DestinationTownId, caravan.FactionId, msg);
-        logger?.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan", msg, $"Intercepted=true, DestQuality={newQuality:F1}");
+        if (logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Warning))
+        {
+            logger.Warn(state.StrategicTick, LogSegment.Economy, "InterceptCaravan", msg, $"Intercepted=true, DestQuality={newQuality:F1}");
+        }
         return true;
     }
 
@@ -223,26 +252,59 @@ public sealed class EconomyEngine
                b.HasSanctionAgainst(a.FactionId);
     }
 
-    private static void GenerateProfitDrivenCaravans(StrategicWorldState state, EcosystemLogger? logger)
+    private static bool HasCaravanInFlight(List<CaravanOrder> activeCaravans, string destTownId, CommodityCategory cat)
+    {
+        for (int i = 0; i < activeCaravans.Count; i++)
+        {
+            var o = activeCaravans[i];
+            if (!o.IsCompleted && !o.IsIntercepted &&
+                o.Commodity == cat &&
+                string.Equals(o.DestinationTownId, destTownId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void GenerateProfitDrivenCaravans(StrategicWorldState state, EcosystemLogger? logger)
     {
         if (state.ActiveCaravans.Count >= MaxActiveCaravans) return;
 
+        var towns = state.GetTownsSpan();
         bool tradersGuildAlive = state.Factions.TryGetValue("traders_guild", out var tg) && !tg.IsEradicated;
 
-        foreach (var dest in state.Towns.Values)
+        // Pre-index surplus origins per commodity once per tick (O(T * C) instead of O(T^2 * C), 0 list allocations)
+        for (int c = 0; c < TownState.CommodityCount; c++)
         {
+            _surplusByCommodity[c].Clear();
+        }
+        for (int i = 0; i < towns.Length; i++)
+        {
+            var t = towns[i];
+            if (t.IsRazed) continue;
+            for (int c = 0; c < TownState.CommodityCount; c++)
+            {
+                if (t.HasSurplus((CommodityCategory)c))
+                {
+                    _surplusByCommodity[c].Add(t);
+                }
+            }
+        }
+
+        for (int d = 0; d < towns.Length; d++)
+        {
+            var dest = towns[d];
             if (dest.IsRazed || state.ActiveCaravans.Count >= MaxActiveCaravans) continue;
+
+            state.Factions.TryGetValue(dest.OwnerFactionId, out var destFac);
 
             for (int c = 0; c < TownState.CommodityCount; c++)
             {
                 var cat = (CommodityCategory)c;
-                if (!dest.HasShortage(cat)) continue;
-
-                bool alreadyInFlight = state.ActiveCaravans.Exists(o =>
-                    !o.IsCompleted && !o.IsIntercepted &&
-                    o.DestinationTownId == dest.TownId &&
-                    o.Commodity == cat);
-                if (alreadyInFlight) continue;
+                var surplusOrigins = _surplusByCommodity[c];
+                if (surplusOrigins.Count == 0 || !dest.HasShortage(cat)) continue;
+                if (HasCaravanInFlight(state.ActiveCaravans, dest.TownId, cat)) continue;
 
                 TownState? bestOrigin = null;
                 double bestOriginPrice = 1.0;
@@ -250,18 +312,15 @@ public sealed class EconomyEngine
                 string bestCarrierId = string.Empty;
                 double destPrice = dest.GetPriceMultiplier(cat);
 
-                state.Factions.TryGetValue(dest.OwnerFactionId, out var destFac);
-
-                foreach (var origin in state.Towns.Values)
+                for (int oIdx = 0; oIdx < surplusOrigins.Count; oIdx++)
                 {
-                    if (origin.IsRazed || origin.TownId == dest.TownId) continue;
-                    if (!origin.HasSurplus(cat)) continue;
+                    var origin = surplusOrigins[oIdx];
+                    if (ReferenceEquals(origin, dest) || !origin.HasSurplus(cat)) continue;
 
                     state.Factions.TryGetValue(origin.OwnerFactionId, out var originFac);
                     if (originFac is not null && destFac is not null && AreTradeHostile(originFac, destFac))
                         continue;
 
-                    // Fixes A4: Check carrier faction (traders_guild or origin owner) against war/sanctions with both endpoints
                     string carrierId = origin.OwnerFactionId;
                     if (tradersGuildAlive && tg is not null)
                     {
@@ -313,7 +372,10 @@ public sealed class EconomyEngine
                     state.ActiveCaravans.Add(order);
                     string msg = $"Caravan #{id} dispatched {order.Quantity:F0} {cat} from {bestOrigin.Name} -> {dest.Name} (carrier={bestCarrierId}, spread {destPrice:F2}x vs {bestOriginPrice:F2}x)";
                     state.EmitEvent(EcosystemEventKind.CaravanDispatched, bestOrigin.TownId, dest.TownId, msg);
-                    logger?.Info(state.StrategicTick, LogSegment.Economy, "DispatchCaravan", msg, $"OrderId={id}, ExpectedProfit={order.ExpectedProfit:F0}");
+                    if (logger is not null && logger.IsEnabled(LogSegment.Economy, LogLevel.Info))
+                    {
+                        logger.Info(state.StrategicTick, LogSegment.Economy, "DispatchCaravan", msg, $"OrderId={id}, ExpectedProfit={order.ExpectedProfit:F0}");
+                    }
                     break;
                 }
             }

@@ -77,7 +77,7 @@ public sealed class TownState
         _ => "Masterwork / Edgewalkers"
     };
 
-    public void Hash(IEcosystemHasher h)
+    public void Hash<THasher>(ref THasher h) where THasher : IEcosystemHasher
     {
         h.Add(TownId);
         h.Add(OwnerFactionId);

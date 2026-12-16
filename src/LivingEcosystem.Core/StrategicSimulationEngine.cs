@@ -35,7 +35,11 @@ public sealed class StrategicSimulationEngine
     {
         State.StrategicTick++;
         ulong t = State.StrategicTick;
-        Logger.Debug(t, LogSegment.Core, "StepStrategicTick.Begin", $"Advancing strategic tick to {t}");
+        bool debugCore = Logger.IsEnabled(LogSegment.Core, LogLevel.Debug);
+        if (debugCore)
+        {
+            Logger.Debug(t, LogSegment.Core, "StepStrategicTick.Begin", $"Advancing strategic tick to {t}");
+        }
 
         try
         {
@@ -44,9 +48,12 @@ public sealed class StrategicSimulationEngine
             StrategicAi.Tick(State, Logger);
             Diplomacy.Tick(State, Logger);
 
-            Logger.Debug(t, LogSegment.Core, "StepStrategicTick.End",
-                BuildStatusSummary(),
-                $"Caravans={State.ActiveCaravans.Count}");
+            if (debugCore)
+            {
+                Logger.Debug(t, LogSegment.Core, "StepStrategicTick.End",
+                    BuildStatusSummary(),
+                    $"Caravans={State.ActiveCaravans.Count}");
+            }
         }
         catch (Exception ex)
         {

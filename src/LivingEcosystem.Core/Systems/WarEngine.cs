@@ -11,6 +11,9 @@ namespace LivingEcosystem.Core.Systems;
 /// </summary>
 public sealed class WarEngine
 {
+    private readonly List<FactionState> _scratchBandits = new(8);
+    private readonly List<FactionState> _scratchCoalition = new(8);
+
     public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
         DecayRegionalBanditry(state);
@@ -36,7 +39,7 @@ public sealed class WarEngine
             if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) continue;
             if (faction.FactionId == "traders_guild") continue;
 
-            if (state.GetTownsOwnedBy(faction.FactionId).Count == 0)
+            if (!state.HasAnyTownOwnedBy(faction.FactionId))
             {
                 faction.Manpower = Math.Max(0, faction.Manpower - Math.Max(15, faction.Manpower / 3));
                 faction.CommandChainAlive = Math.Max(0, faction.CommandChainAlive - 1);
@@ -47,8 +50,10 @@ public sealed class WarEngine
 
     private static void ProcessHostileOccupationUnrest(StrategicWorldState state, EcosystemLogger? logger)
     {
-        foreach (var town in state.Towns.Values)
+        var towns = state.GetTownsSpan();
+        for (int i = 0; i < towns.Length; i++)
         {
+            var town = towns[i];
             if (town.IsRazed) continue;
 
             bool foreignOccupation = !string.Equals(town.OwnerFactionId, town.OriginalCultureFactionId, StringComparison.Ordinal);
@@ -70,7 +75,10 @@ public sealed class WarEngine
                     town.Unrest = 60.0;
                     string msg = $"Popular uprising in {town.Name} weakened occupying garrison!";
                     state.EmitEvent(EcosystemEventKind.BattleResolved, town.TownId, town.OwnerFactionId, msg);
-                    logger?.Warn(state.StrategicTick, LogSegment.War, "OccupationUprising", msg, $"Garrison={town.GarrisonStrength}, Unrest={town.Unrest:F0}");
+                    if (logger is not null && logger.IsEnabled(LogSegment.War, LogLevel.Warning))
+                    {
+                        logger.Warn(state.StrategicTick, LogSegment.War, "OccupationUprising", msg, $"Garrison={town.GarrisonStrength}, Unrest={town.Unrest:F0}");
+                    }
                 }
             }
             else if (!town.IsUnderSiege && !town.HasShortage(CommodityCategory.Food))
@@ -82,9 +90,10 @@ public sealed class WarEngine
 
     private static void ResolveOffScreenCampaigns(StrategicWorldState state, EcosystemLogger? logger)
     {
-        foreach (var town in state.Towns.Values)
+        var towns = state.GetTownsSpan();
+        for (int i = 0; i < towns.Length; i++)
         {
-            town.IsUnderSiege = false;
+            towns[i].IsUnderSiege = false;
         }
 
         ulong battleCounter = 0;
@@ -93,29 +102,30 @@ public sealed class WarEngine
             if (attacker.IsEradicated || attacker.ActiveWars.Count == 0) continue;
             if (attacker.HasTrait(FactionTraits.PlayerFaction)) continue;
             if (attacker.HasTrait(FactionTraits.PlayingTall)) continue;
-            // Fixes M4: Bankrupt factions cannot launch offensive campaigns for free
             if (attacker.Supplies < 35.0 || attacker.Manpower < 15 || attacker.Cats < 500) continue;
-
-            var attackerTowns = state.GetTownsOwnedBy(attacker.FactionId);
-            if (attackerTowns.Count == 0) continue;
+            if (!state.HasAnyTownOwnedBy(attacker.FactionId)) continue;
 
             TownState? targetTown = null;
-            double bestDistance = double.MaxValue;
+            double bestDistanceSq = double.MaxValue;
 
-            foreach (var enemyId in attacker.ActiveWars)
+            // Zero-allocation closest front pair search using squared distance (avoids Sqrt inside inner loop!)
+            for (int tIdx = 0; tIdx < towns.Length; tIdx++)
             {
-                if (!state.Factions.TryGetValue(enemyId, out var enemy) || enemy.IsEradicated) continue;
-                var enemyTowns = state.GetTownsOwnedBy(enemyId);
-                foreach (var town in enemyTowns)
+                var enemyTown = towns[tIdx];
+                if (enemyTown.IsRazed || !attacker.IsAtWarWith(enemyTown.OwnerFactionId)) continue;
+                if (!state.Factions.TryGetValue(enemyTown.OwnerFactionId, out var enemyFac) || enemyFac.IsEradicated) continue;
+
+                for (int oIdx = 0; oIdx < towns.Length; oIdx++)
                 {
-                    foreach (var ownTown in attackerTowns)
+                    var ownTown = towns[oIdx];
+                    if (ownTown.IsRazed || !string.Equals(ownTown.OwnerFactionId, attacker.FactionId, StringComparison.Ordinal)) continue;
+                    double dx = ownTown.X - enemyTown.X;
+                    double dz = ownTown.Z - enemyTown.Z;
+                    double d2 = dx * dx + dz * dz;
+                    if (d2 < bestDistanceSq)
                     {
-                        double dist = StrategicWorldState.DistanceBetween(ownTown, town);
-                        if (dist < bestDistance)
-                        {
-                            bestDistance = dist;
-                            targetTown = town;
-                        }
+                        bestDistanceSq = d2;
+                        targetTown = enemyTown;
                     }
                 }
             }
@@ -123,7 +133,7 @@ public sealed class WarEngine
             if (targetTown is null) continue;
             if (!state.Factions.TryGetValue(targetTown.OwnerFactionId, out var defender)) continue;
 
-            ResolveTownBattle(state, attacker, defender, targetTown, bestDistance, ++battleCounter, preferRaze: false, logger: logger);
+            ResolveTownBattle(state, attacker, defender, targetTown, Math.Sqrt(bestDistanceSq), ++battleCounter, preferRaze: false, logger: logger);
         }
     }
 
@@ -209,8 +219,7 @@ public sealed class WarEngine
             int deployed = Math.Min(desiredGarrison, Math.Max(5, winner.Manpower));
             winner.Manpower = Math.Max(0, winner.Manpower - deployed);
 
-            // Fixes A3: Only set IsCapital if winner currently has no capital at all
-            bool winnerAlreadyHasCapital = state.GetTownsOwnedBy(winner.FactionId).Exists(t => t.IsCapital);
+            bool winnerAlreadyHasCapital = state.HasCapitalOwnedBy(winner.FactionId);
             town.OwnerFactionId = winner.FactionId;
             town.IsCapital = !winnerAlreadyHasCapital;
             town.GarrisonStrength = deployed;
@@ -218,20 +227,22 @@ public sealed class WarEngine
             town.Unrest = string.Equals(winner.FactionId, town.OriginalCultureFactionId, StringComparison.Ordinal) ? 10.0 : 65.0;
             string msg = $"{winner.Name} annexed {town.Name} from {loser.Name}!";
             state.EmitEvent(EcosystemEventKind.TownConquered, winner.FactionId, town.TownId, msg);
-            logger?.Info(state.StrategicTick, LogSegment.War, "ConquerTown", msg, $"Outcome=Annexed, DeployedGarrison={deployed}, Unrest={town.Unrest:F0}");
+            if (logger is not null && logger.IsEnabled(LogSegment.War, LogLevel.Info))
+            {
+                logger.Info(state.StrategicTick, LogSegment.War, "ConquerTown", msg, $"Outcome=Annexed, DeployedGarrison={deployed}, Unrest={town.Unrest:F0}");
+            }
         }
 
         if (wasLoserCapital)
         {
             loser.CommandChainAlive = Math.Max(0, loser.CommandChainAlive - 2);
-            // Relocate loser's capital to a remaining intact town if any exists
-            var loserTowns = state.GetTownsOwnedBy(loser.FactionId);
-            if (loserTowns.Count > 0 && !loserTowns.Exists(t => t.IsCapital))
+            if (!state.HasCapitalOwnedBy(loser.FactionId))
             {
-                loserTowns[0].IsCapital = true;
+                var nextCap = state.FindFirstTownOwnedBy(loser.FactionId);
+                if (nextCap is not null) nextCap.IsCapital = true;
             }
         }
-        if (state.GetTownsOwnedBy(loser.FactionId).Count == 0)
+        if (!state.HasAnyTownOwnedBy(loser.FactionId))
         {
             loser.CommandChainAlive = Math.Max(0, loser.CommandChainAlive - 1);
         }
@@ -243,8 +254,7 @@ public sealed class WarEngine
     {
         if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) return false;
 
-        var remainingTowns = state.GetTownsOwnedBy(faction.FactionId);
-        if (remainingTowns.Count == 0 && (faction.CommandChainAlive <= 0 || faction.Manpower < 15))
+        if (!state.HasAnyTownOwnedBy(faction.FactionId) && (faction.CommandChainAlive <= 0 || faction.Manpower < 15))
         {
             faction.IsEradicated = true;
             faction.Supplies = 0;
@@ -253,8 +263,10 @@ public sealed class WarEngine
             state.CleanupFactionReferences(faction.FactionId);
 
             state.RegionalBanditryBonus = Math.Min(30.0, state.RegionalBanditryBonus + 6.0);
-            foreach (var neutralTown in state.Towns.Values)
+            var towns = state.GetTownsSpan();
+            for (int i = 0; i < towns.Length; i++)
             {
+                var neutralTown = towns[i];
                 if (!neutralTown.IsRazed && state.Factions.TryGetValue(neutralTown.OwnerFactionId, out var owner) &&
                     owner.HasTrait(FactionTraits.PlayingTall))
                 {
@@ -266,34 +278,34 @@ public sealed class WarEngine
             state.EmitEvent(EcosystemEventKind.FactionEradicated, faction.FactionId, string.Empty, msg);
             state.EmitEvent(EcosystemEventKind.DiasporaSpawned, faction.FactionId, string.Empty,
                 $"Regional road banditry rose (+6.0) following the collapse of {faction.Name}.");
-            logger?.Warn(state.StrategicTick, LogSegment.War, "CheckFactionEradication", msg, $"Eradicated=true, Banditry={state.RegionalBanditryBonus:F1}");
+            if (logger is not null && logger.IsEnabled(LogSegment.War, LogLevel.Warning))
+            {
+                logger.Warn(state.StrategicTick, LogSegment.War, "CheckFactionEradication", msg, $"Eradicated=true, Banditry={state.RegionalBanditryBonus:F1}");
+            }
             return true;
         }
         return false;
     }
 
-    /// <summary>
-    /// Section 6.2.3: Governance Cap breaks apart minor/bandit factions that over-expand.
-    /// Fixes M4: Debits split resources from parent faction and avoids recursive _splinter_splinter naming.
-    /// </summary>
-    private static void CheckGovernanceCaps(StrategicWorldState state, EcosystemLogger? logger)
+    private void CheckGovernanceCaps(StrategicWorldState state, EcosystemLogger? logger)
     {
-        var candidates = new List<FactionState>();
+        _scratchBandits.Clear();
         foreach (var f in state.Factions.Values)
         {
             if (!f.IsEradicated && f.HasTrait(FactionTraits.MinorBandit))
             {
-                candidates.Add(f);
+                _scratchBandits.Add(f);
             }
         }
 
-        foreach (var faction in candidates)
+        for (int b = 0; b < _scratchBandits.Count; b++)
         {
-            var towns = state.GetTownsOwnedBy(faction.FactionId);
-            if (towns.Count <= faction.GovernanceCap) continue;
+            var faction = _scratchBandits[b];
+            if (state.CountTownsOwnedBy(faction.FactionId) <= faction.GovernanceCap) continue;
 
-            // Pick a non-capital town if possible
-            var splinterTown = towns.FindLast(t => !t.IsCapital) ?? towns[^1];
+            var splinterTown = state.FindLastTownOwnedBy(faction.FactionId, preferNonCapital: true);
+            if (splinterTown is null) continue;
+
             string baseId = faction.FactionId.EndsWith("_splinter", StringComparison.Ordinal)
                 ? faction.FactionId[..^"_splinter".Length]
                 : faction.FactionId;
@@ -334,7 +346,7 @@ public sealed class WarEngine
                 splinter.Manpower += splitMp;
             }
 
-            bool splinterHasCap = state.GetTownsOwnedBy(splinterId).Exists(t => t.IsCapital);
+            bool splinterHasCap = state.HasCapitalOwnedBy(splinterId);
             splinterTown.OwnerFactionId = splinterId;
             splinterTown.IsCapital = !splinterHasCap;
             splinterTown.Unrest = 30.0;
@@ -344,15 +356,14 @@ public sealed class WarEngine
 
             string msg = $"{faction.Name} exceeded Governance Cap ({faction.GovernanceCap}); {splinter.Name} seceded in {splinterTown.Name}!";
             state.EmitEvent(EcosystemEventKind.GovernanceFragmentation, faction.FactionId, splinterTown.TownId, msg);
-            logger?.Warn(state.StrategicTick, LogSegment.War, "CheckGovernanceCaps", msg, $"SplinterFaction={splinterId}, Town={splinterTown.TownId}");
+            if (logger is not null && logger.IsEnabled(LogSegment.War, LogLevel.Warning))
+            {
+                logger.Warn(state.StrategicTick, LogSegment.War, "CheckGovernanceCaps", msg, $"SplinterFaction={splinterId}, Town={splinterTown.TownId}");
+            }
         }
     }
 
-    /// <summary>
-    /// Section 6.2.4: Containment Coalitions (Balance of Power) when Global Threat Index spikes.
-    /// Fixes A3: Excludes landless factions (e.g. traders_guild) and never drags an overlord/vassal pair without breaking vassalage.
-    /// </summary>
-    private static void CheckBalanceOfPowerCoalitions(StrategicWorldState state, EcosystemLogger? logger)
+    private void CheckBalanceOfPowerCoalitions(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var aggressor in state.Factions.Values)
         {
@@ -364,7 +375,7 @@ public sealed class WarEngine
 
             if (aggressor.GlobalThreatIndex < 70.0) continue;
 
-            var coalitionMembers = new List<FactionState>();
+            _scratchCoalition.Clear();
             foreach (var other in state.Factions.Values)
             {
                 if (other.IsEradicated || other.FactionId == aggressor.FactionId) continue;
@@ -372,27 +383,27 @@ public sealed class WarEngine
                 if (other.HasTrait(FactionTraits.PlayingTall) ||
                     other.HasTrait(FactionTraits.PlayerFaction) ||
                     other.HasTrait(FactionTraits.MinorBandit)) continue;
-                if (state.GetTownsOwnedBy(other.FactionId).Count == 0) continue; // Exclude nomadic/landless guilds (fixes A3)
+                if (!state.HasAnyTownOwnedBy(other.FactionId)) continue;
 
                 if (!other.IsAtWarWith(aggressor.FactionId))
                 {
-                    coalitionMembers.Add(other);
+                    _scratchCoalition.Add(other);
                 }
             }
 
-            if (coalitionMembers.Count >= 2)
+            if (_scratchCoalition.Count >= 2)
             {
-                for (int i = 0; i < coalitionMembers.Count; i++)
+                for (int i = 0; i < _scratchCoalition.Count; i++)
                 {
-                    var m = coalitionMembers[i];
+                    var m = _scratchCoalition[i];
                     FactionState.RemoveSorted(m.ActiveAlliances, aggressor.FactionId);
                     FactionState.RemoveSorted(aggressor.ActiveAlliances, m.FactionId);
                     FactionState.AddSortedUnique(m.ActiveWars, aggressor.FactionId);
                     FactionState.AddSortedUnique(aggressor.ActiveWars, m.FactionId);
 
-                    for (int j = i + 1; j < coalitionMembers.Count; j++)
+                    for (int j = i + 1; j < _scratchCoalition.Count; j++)
                     {
-                        var peer = coalitionMembers[j];
+                        var peer = _scratchCoalition[j];
                         FactionState.RemoveSorted(m.ActiveWars, peer.FactionId);
                         FactionState.RemoveSorted(peer.ActiveWars, m.FactionId);
                         FactionState.AddSortedUnique(m.ActiveAlliances, peer.FactionId);
@@ -401,9 +412,12 @@ public sealed class WarEngine
                 }
 
                 aggressor.GlobalThreatIndex = 50.0;
-                string msg = $"Balance-of-Power Containment Coalition formed by {coalitionMembers.Count} factions against {aggressor.Name}!";
+                string msg = $"Balance-of-Power Containment Coalition formed by {_scratchCoalition.Count} factions against {aggressor.Name}!";
                 state.EmitEvent(EcosystemEventKind.ContainmentCoalition, aggressor.FactionId, string.Empty, msg);
-                logger?.Warn(state.StrategicTick, LogSegment.War, "CheckBalanceOfPowerCoalitions", msg, $"CoalitionSize={coalitionMembers.Count}");
+                if (logger is not null && logger.IsEnabled(LogSegment.War, LogLevel.Warning))
+                {
+                    logger.Warn(state.StrategicTick, LogSegment.War, "CheckBalanceOfPowerCoalitions", msg, $"CoalitionSize={_scratchCoalition.Count}");
+                }
             }
         }
     }

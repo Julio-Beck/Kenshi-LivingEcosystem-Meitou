@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace LivingEcosystem.Core;
 
 /// <summary>
@@ -6,6 +8,7 @@ namespace LivingEcosystem.Core;
 /// </summary>
 public static class DeterministicRng
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong SplitMix64(ulong x)
     {
         x += 0x9E3779B97F4A7C15UL;
@@ -14,6 +17,7 @@ public static class DeterministicRng
         return x ^ (x >> 31);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong HashString(string value)
     {
         ulong hash = 14695981039346656037UL;
@@ -31,18 +35,12 @@ public static class DeterministicRng
         return SplitMix64(mixed);
     }
 
-    /// <summary>
-    /// Returns a deterministic double in [0.0, 1.0).
-    /// </summary>
     public static double NextDouble(ulong worldSeed, ulong tick, string purpose, ulong counter = 0)
     {
         ulong value = NextUInt64(worldSeed, tick, purpose, counter);
         return (value >> 11) * (1.0 / (1UL << 53));
     }
 
-    /// <summary>
-    /// Returns a deterministic integer in [minInclusive, maxExclusive).
-    /// </summary>
     public static int NextInt(ulong worldSeed, ulong tick, string purpose, int minInclusive, int maxExclusive, ulong counter = 0)
     {
         if (maxExclusive <= minInclusive) return minInclusive;
@@ -52,8 +50,7 @@ public static class DeterministicRng
 }
 
 /// <summary>
-/// Engine-agnostic state hasher interface so Layer 1 can feed deterministic hashes
-/// into MeitouClient's StateHasher in Layer 2 or FnvStateHasher in unit tests.
+/// Zero-allocation generic struct hasher interface (fixes FPS-6: avoids boxing & heap allocation on Hash).
 /// </summary>
 public interface IEcosystemHasher
 {
@@ -65,20 +62,35 @@ public interface IEcosystemHasher
     void Add(string value);
 }
 
-public sealed class FnvStateHasher : IEcosystemHasher
+/// <summary>
+/// Value-type FNV-1a 64-bit state hasher (0 heap bytes when passed via ref generic <THasher>).
+/// </summary>
+public struct FnvStateHasher : IEcosystemHasher
 {
-    public ulong Value { get; private set; } = 14695981039346656037UL;
+    public ulong Value { get; private set; }
 
+    public FnvStateHasher()
+    {
+        Value = 14695981039346656037UL;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Mix(ulong v)
     {
         Value ^= v;
         Value *= 1099511628211UL;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(int value) => Mix((ulong)(uint)value);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(long value) => Mix((ulong)value);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(ulong value) => Mix(value);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(double value) => Mix((ulong)BitConverter.DoubleToInt64Bits(value == 0.0 ? 0.0 : value));
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(bool value) => Mix(value ? 1UL : 0UL);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(string value) => Mix(DeterministicRng.HashString(value ?? string.Empty));
 }

@@ -79,7 +79,7 @@ public sealed class FactionState
         if (idx >= 0) list.RemoveAt(idx);
     }
 
-    public void Hash(IEcosystemHasher h)
+    public void Hash<THasher>(ref THasher h) where THasher : IEcosystemHasher
     {
         h.Add(FactionId);
         h.Add((int)Traits);
@@ -106,12 +106,12 @@ public sealed class FactionState
         h.Add(TicksAtMaxTrust);
 
         h.Add(ActiveWars.Count);
-        foreach (var id in ActiveWars) h.Add(id);
+        for (int i = 0; i < ActiveWars.Count; i++) h.Add(ActiveWars[i]);
         h.Add(ActiveAlliances.Count);
-        foreach (var id in ActiveAlliances) h.Add(id);
+        for (int i = 0; i < ActiveAlliances.Count; i++) h.Add(ActiveAlliances[i]);
         h.Add(TradeSanctionsAgainst.Count);
-        foreach (var id in TradeSanctionsAgainst) h.Add(id);
+        for (int i = 0; i < TradeSanctionsAgainst.Count; i++) h.Add(TradeSanctionsAgainst[i]);
         h.Add(VassalFactionIds.Count);
-        foreach (var id in VassalFactionIds) h.Add(id);
+        for (int i = 0; i < VassalFactionIds.Count; i++) h.Add(VassalFactionIds[i]);
     }
 }
