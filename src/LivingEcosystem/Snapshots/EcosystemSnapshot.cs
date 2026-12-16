@@ -5,7 +5,7 @@ namespace LivingEcosystem.Snapshots;
 
 /// <summary>
 /// Immutable host-thread snapshot published via ISnapshotSource (WorldSnapshot.Extras).
-/// UI extensions, map markers, and console commands read this safely without touching World.
+/// UI extensions, map markers, frame notifications (M1), and console commands read this safely without touching World.
 /// </summary>
 public sealed class EcosystemSnapshot
 {
@@ -15,6 +15,7 @@ public sealed class EcosystemSnapshot
     public IReadOnlyList<FactionSnapshotView> Factions { get; init; } = Array.Empty<FactionSnapshotView>();
     public IReadOnlyList<CaravanSnapshotView> Caravans { get; init; } = Array.Empty<CaravanSnapshotView>();
     public IReadOnlyList<string> RecentEvents { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<MajorEventView> MajorEvents { get; init; } = Array.Empty<MajorEventView>();
 
     public static EcosystemSnapshot FromEngine(StrategicSimulationEngine engine)
     {
@@ -60,7 +61,6 @@ public sealed class EcosystemSnapshot
                 f.VassalFactionIds.Count));
         }
 
-        // Only expose live in-flight caravans (fixes M3)
         var caravans = new List<CaravanSnapshotView>(state.ActiveCaravans.Count);
         foreach (var c in state.ActiveCaravans)
         {
@@ -82,6 +82,24 @@ public sealed class EcosystemSnapshot
             events.Add($"[#{e.Sequence}][T{e.Tick}] {e.Summary}");
         }
 
+        var majorEvents = new List<MajorEventView>();
+        int majorStart = Math.Max(0, state.RecentEvents.Count - 32);
+        for (int i = majorStart; i < state.RecentEvents.Count; i++)
+        {
+            var ev = state.RecentEvents[i];
+            if (ev.Kind is EcosystemEventKind.TownConquered
+                or EcosystemEventKind.TownRazed
+                or EcosystemEventKind.FactionEradicated
+                or EcosystemEventKind.CoordinatedCoup
+                or EcosystemEventKind.FactionsUnified
+                or EcosystemEventKind.ContainmentCoalition
+                or EcosystemEventKind.PunitiveExpedition
+                or EcosystemEventKind.CaravanIntercepted)
+            {
+                majorEvents.Add(new MajorEventView(ev.Sequence, ev.Summary));
+            }
+        }
+
         return new EcosystemSnapshot
         {
             StrategicTick = state.StrategicTick,
@@ -89,15 +107,14 @@ public sealed class EcosystemSnapshot
             Towns = towns,
             Factions = factions,
             Caravans = caravans,
-            RecentEvents = events
+            RecentEvents = events,
+            MajorEvents = majorEvents
         };
     }
 }
 
-/// <summary>
-/// Lock-free immutable telemetry snapshot for Dialogue Conditions (fixes C1).
-/// Safe to read from both tick thread and host-thread UI dialogue previews.
-/// </summary>
+public sealed record MajorEventView(long Sequence, string Summary);
+
 public sealed record DialogueReadout(
     ulong StrategicTick,
     bool AnyTownShortage,

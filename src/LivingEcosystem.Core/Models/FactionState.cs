@@ -46,6 +46,23 @@ public sealed class FactionState
 
     public bool HasTrait(FactionTraits trait) => (Traits & trait) != 0;
 
+    /// <summary>
+    /// Resets all vassal-specific state when vassalage ends or transfers (fixes A1).
+    /// </summary>
+    public void ClearVassalageState()
+    {
+        OverlordFactionId = null;
+        IsFalseSubmission = false;
+        ClandestineWeaponStock = 0.0;
+        ClandestinePrepProgress = 0.0;
+        PlotUncoveredByOverlord = false;
+        PoliticalHostagesHeldByOverlord = 0;
+        OverlordGarrisonPresent = false;
+        TaxReliefActive = false;
+        TrustWithOverlord = 50.0;
+        TicksAtMaxTrust = 0;
+    }
+
     public bool IsAtWarWith(string otherFactionId) => ActiveWars.BinarySearch(otherFactionId, StringComparer.Ordinal) >= 0;
     public bool IsAlliedWith(string otherFactionId) => ActiveAlliances.BinarySearch(otherFactionId, StringComparer.Ordinal) >= 0;
     public bool HasSanctionAgainst(string otherFactionId) => TradeSanctionsAgainst.BinarySearch(otherFactionId, StringComparer.Ordinal) >= 0;

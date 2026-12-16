@@ -26,6 +26,8 @@ public sealed class LivingEcosystemUiPreferences
 
 public sealed class LivingEcosystemSettings
 {
+    public const string LoggingSubGroup = "Logging";
+
     [Setting("Strategic tick interval (SlowWorld ticks)", Min = 1, Max = 120, Step = 1)]
     public int StrategicTickInterval { get; set; } = 10;
 
@@ -39,46 +41,45 @@ public sealed class LivingEcosystemSettings
     public bool PostMajorEvents { get; set; } = true;
 
     // --- Diagnostics & Logging Controls ---
-    [Setting("Logging", Header = true)]
-    public bool LoggingHeader { get; set; } = true;
-
-    [Setting("Enable diagnostic logging")]
+    // Fixes C1: Header = true MUST have a SubGroup, otherwise MeitouClient refuses the mod on startup!
+    [Setting("Enable diagnostic logging", SubGroup = LoggingSubGroup, Header = true,
+        Hint = "Toggle segmented diagnostic logs for LivingEcosystem (does not affect determinism).")]
     public bool EnableLogging { get; set; } = true;
 
-    [Setting("Minimum log level")]
+    [Setting("Minimum log level", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public LogLevel MinimumLogLevel { get; set; } = LogLevel.Info;
 
-    [Setting("Mirror logs to Meitou log.txt")]
+    [Setting("Mirror logs to Meitou log.txt", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool MirrorToMeitouLog { get; set; } = true;
 
-    [Setting("Log: Core & Tick")]
+    [Setting("Log: Core & Tick", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogCore { get; set; } = true;
 
-    [Setting("Log: Economy & Caravans")]
+    [Setting("Log: Economy & Caravans", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogEconomy { get; set; } = true;
 
-    [Setting("Log: War & Conquest")]
+    [Setting("Log: War & Conquest", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogWar { get; set; } = true;
 
-    [Setting("Log: Strategic AI")]
+    [Setting("Log: Strategic AI", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogStrategicAi { get; set; } = true;
 
-    [Setting("Log: Diplomacy & Vassalage")]
+    [Setting("Log: Diplomacy & Vassalage", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogDiplomacy { get; set; } = true;
 
-    [Setting("Log: Save / Load")]
+    [Setting("Log: Save / Load", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogSaveLoad { get; set; } = true;
 
-    [Setting("Log: World Bridge (Prices / Platoons)")]
+    [Setting("Log: World Bridge (Prices / Platoons)", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogBridge { get; set; } = true;
 
-    [Setting("Log: Commands (F10 / Console)")]
+    [Setting("Log: Commands (F10 / Console)", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogCommands { get; set; } = true;
 
-    [Setting("Log: Dialogue")]
+    [Setting("Log: Dialogue", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogDialogue { get; set; } = true;
 
-    [Setting("Log: UI & Map Markers")]
+    [Setting("Log: UI & Map Markers", SubGroup = LoggingSubGroup, VisibleWhen = nameof(EnableLogging))]
     public bool LogUi { get; set; } = false;
 
     public LogSegment BuildSegmentMask()
@@ -112,24 +113,53 @@ public sealed class LivingEcosystemSettings
     }
 
     /// <summary>
-    /// Synchronizes settings properties back from logger after console/F10 commands (fixes B1).
+    /// Persists console/F10 logger changes back through ModSettingsGroup so MeitouClient saves them to meitou.user.json (fixes M2).
     /// </summary>
-    public void SyncFromLogger(EcosystemLogger logger)
+    public void SyncFromLogger(EcosystemLogger logger, ModSettingsGroup? group = null)
     {
-        EnableLogging = logger.Enabled;
-        MinimumLogLevel = logger.MinimumLevel;
-        MirrorToMeitouLog = logger.MirrorToHostLog;
-
         var mask = logger.EnabledSegments;
-        LogCore = (mask & LogSegment.Core) != 0;
-        LogEconomy = (mask & LogSegment.Economy) != 0;
-        LogWar = (mask & LogSegment.War) != 0;
-        LogStrategicAi = (mask & LogSegment.StrategicAi) != 0;
-        LogDiplomacy = (mask & LogSegment.Diplomacy) != 0;
-        LogSaveLoad = (mask & LogSegment.SaveLoad) != 0;
-        LogBridge = (mask & LogSegment.Bridge) != 0;
-        LogCommands = (mask & LogSegment.Commands) != 0;
-        LogDialogue = (mask & LogSegment.Dialogue) != 0;
-        LogUi = (mask & LogSegment.Ui) != 0;
+        if (group is null)
+        {
+            EnableLogging = logger.Enabled;
+            MinimumLogLevel = logger.MinimumLevel;
+            MirrorToMeitouLog = logger.MirrorToHostLog;
+            LogCore = (mask & LogSegment.Core) != 0;
+            LogEconomy = (mask & LogSegment.Economy) != 0;
+            LogWar = (mask & LogSegment.War) != 0;
+            LogStrategicAi = (mask & LogSegment.StrategicAi) != 0;
+            LogDiplomacy = (mask & LogSegment.Diplomacy) != 0;
+            LogSaveLoad = (mask & LogSegment.SaveLoad) != 0;
+            LogBridge = (mask & LogSegment.Bridge) != 0;
+            LogCommands = (mask & LogSegment.Commands) != 0;
+            LogDialogue = (mask & LogSegment.Dialogue) != 0;
+            LogUi = (mask & LogSegment.Ui) != 0;
+            return;
+        }
+
+        SetSettingIfPresent(group, nameof(EnableLogging), logger.Enabled);
+        SetSettingIfPresent(group, nameof(MinimumLogLevel), logger.MinimumLevel);
+        SetSettingIfPresent(group, nameof(MirrorToMeitouLog), logger.MirrorToHostLog);
+        SetSettingIfPresent(group, nameof(LogCore), (mask & LogSegment.Core) != 0);
+        SetSettingIfPresent(group, nameof(LogEconomy), (mask & LogSegment.Economy) != 0);
+        SetSettingIfPresent(group, nameof(LogWar), (mask & LogSegment.War) != 0);
+        SetSettingIfPresent(group, nameof(LogStrategicAi), (mask & LogSegment.StrategicAi) != 0);
+        SetSettingIfPresent(group, nameof(LogDiplomacy), (mask & LogSegment.Diplomacy) != 0);
+        SetSettingIfPresent(group, nameof(LogSaveLoad), (mask & LogSegment.SaveLoad) != 0);
+        SetSettingIfPresent(group, nameof(LogBridge), (mask & LogSegment.Bridge) != 0);
+        SetSettingIfPresent(group, nameof(LogCommands), (mask & LogSegment.Commands) != 0);
+        SetSettingIfPresent(group, nameof(LogDialogue), (mask & LogSegment.Dialogue) != 0);
+        SetSettingIfPresent(group, nameof(LogUi), (mask & LogSegment.Ui) != 0);
+    }
+
+    private static void SetSettingIfPresent(ModSettingsGroup group, string propertyName, object value)
+    {
+        foreach (var setting in group.Settings)
+        {
+            if (string.Equals(setting.Key, propertyName, StringComparison.Ordinal))
+            {
+                setting.Set(value);
+                return;
+            }
+        }
     }
 }

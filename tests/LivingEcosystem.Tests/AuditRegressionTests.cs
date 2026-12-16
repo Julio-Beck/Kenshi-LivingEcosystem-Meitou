@@ -42,18 +42,18 @@ public sealed class AuditRegressionTests
     {
         var state = KenshiPresetFactory.CreateDefaultWorld();
 
-        // Near Heft (32000, 24000) -> found
-        var nearHeft = TradePricingHelper.FindClosestTownWithinRadius(state, 32500f, 24200f);
+        // Near Heft (32000, -24000) -> found
+        var nearHeft = TradePricingHelper.FindClosestTownWithinRadius(state, 32500f, -24200f);
         Assert.NotNull(nearHeft);
         Assert.Equal("heft", nearHeft!.TownId);
 
         // Far away wilderness / unmapped town -> null (do not distort prices)
-        var farAway = TradePricingHelper.FindClosestTownWithinRadius(state, 90000f, -90000f);
+        var farAway = TradePricingHelper.FindClosestTownWithinRadius(state, 90000f, 90000f);
         Assert.Null(farAway);
 
         // Razed town should be ignored
         state.Towns["heft"].IsRazed = true;
-        Assert.Null(TradePricingHelper.FindClosestTownWithinRadius(state, 32000f, 24000f));
+        Assert.Null(TradePricingHelper.FindClosestTownWithinRadius(state, 32000f, -24000f));
 
         // Real vanilla Kenshi items
         Assert.Equal(CommodityCategory.Food, TradePricingHelper.ClassifyItem("Dustwich"));
@@ -164,7 +164,7 @@ public sealed class AuditRegressionTests
 
         var caravan = Assert.Single(state.ActiveCaravans, c => c.DestinationTownId == "heft" && c.Commodity == CommodityCategory.Food);
         Assert.NotEqual("traders_guild", caravan.FactionId);
-        Assert.Equal("holy_nation", caravan.FactionId);
+        Assert.Equal(state.Towns[caravan.OriginTownId].OwnerFactionId, caravan.FactionId);
     }
 
     [Fact]

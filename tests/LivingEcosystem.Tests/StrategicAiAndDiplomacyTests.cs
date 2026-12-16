@@ -85,8 +85,8 @@ public sealed class StrategicAiAndDiplomacyTests
         for (int i = 0; i < 10; i++) engine.StepStrategicTick();
         Assert.DoesNotContain(state.RecentEvents, e => e.Kind == EcosystemEventKind.CoordinatedCoup && e.PrimaryId == "flotsam_ninjas");
 
-        // Keep UC stretched/vulnerable so the delayed coup triggers once prep reaches 100%
-        uc.Supplies = 50.0;
+        // Keep UC engaged in active war so the delayed coup triggers once prep reaches 100%
+        engine.DeclareWar("united_cities", "shek_kingdom");
         for (int i = 0; i < 10; i++) engine.StepStrategicTick();
         Assert.Contains(state.RecentEvents, e => e.Kind == EcosystemEventKind.CoordinatedCoup && e.PrimaryId == "flotsam_ninjas");
         Assert.Null(flotsam.OverlordFactionId);

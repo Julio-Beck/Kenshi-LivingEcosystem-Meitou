@@ -77,7 +77,13 @@ public sealed class EcosystemLogger
     public LogSegment EnabledSegments
     {
         get => (LogSegment)_enabledSegments;
-        set => _enabledSegments = (uint)value;
+        set
+        {
+            lock (_gate)
+            {
+                _enabledSegments = (uint)(value & LogSegment.All);
+            }
+        }
     }
 
     public int MaxEntries
@@ -189,7 +195,14 @@ public sealed class EcosystemLogger
         => Log(tick, seg, LogLevel.Warning, op, msg, ret);
 
     public void Error(ulong tick, LogSegment seg, string op, string msg, Exception? ex = null)
-        => Log(tick, seg, LogLevel.Error, op, msg, null, ex is null ? null : $"{ex.GetType().Name}: {ex.Message}");
+    {
+        string? detail = ex is null
+            ? null
+            : ex.InnerException is null
+                ? $"{ex.GetType().Name}: {ex.Message}"
+                : $"{ex.GetType().Name}: {ex.Message} (Inner: {ex.InnerException.GetType().Name}: {ex.InnerException.Message})";
+        Log(tick, seg, LogLevel.Error, op, msg, null, detail);
+    }
 
     public IReadOnlyList<LogEntry> Snapshot(LogSegment? segmentFilter = null, int? tailCount = null)
     {
@@ -228,7 +241,11 @@ public sealed class EcosystemLogger
 
     public string ExportToFile(string filePath, LogExportFormat format, LogSegment? segmentFilter = null)
     {
-        var entries = Snapshot(segmentFilter);
+        return ExportSnapshotToFile(Snapshot(segmentFilter), filePath, format);
+    }
+
+    public static string ExportSnapshotToFile(IReadOnlyList<LogEntry> entries, string filePath, LogExportFormat format)
+    {
         string fullPath = Path.GetFullPath(filePath);
         string? dir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(dir))
@@ -313,18 +330,58 @@ public sealed class EcosystemLogger
         return s;
     }
 
+    private static bool IsPureNumeric(string text)
+    {
+        string trimmed = text.Trim();
+        if (trimmed.Length == 0) return false;
+        int start = (trimmed[0] == '+' || trimmed[0] == '-') ? 1 : 0;
+        if (start == trimmed.Length) return false;
+        for (int i = start; i < trimmed.Length; i++)
+        {
+            if (!char.IsDigit(trimmed[i])) return false;
+        }
+        return true;
+    }
+
     public static bool TryParseSegment(string text, out LogSegment segment)
     {
-        return Enum.TryParse(text, ignoreCase: true, out segment) && segment != LogSegment.None;
+        segment = LogSegment.None;
+        if (string.IsNullOrWhiteSpace(text) || IsPureNumeric(text)) return false;
+        if (!Enum.TryParse(text, ignoreCase: true, out segment)) return false;
+        return segment != LogSegment.None && (segment & ~LogSegment.All) == 0;
     }
 
     public static bool TryParseLevel(string text, out LogLevel level)
     {
-        return Enum.TryParse(text, ignoreCase: true, out level);
+        level = default;
+        if (string.IsNullOrWhiteSpace(text) || IsPureNumeric(text)) return false;
+        return Enum.TryParse(text, ignoreCase: true, out level) && Enum.IsDefined(level);
     }
 
     public static bool TryParseExportFormat(string text, out LogExportFormat format)
     {
-        return Enum.TryParse(text, ignoreCase: true, out format);
+        format = default;
+        if (string.IsNullOrWhiteSpace(text) || IsPureNumeric(text)) return false;
+        return Enum.TryParse(text, ignoreCase: true, out format) && Enum.IsDefined(format);
+    }
+
+    public static bool TryParseStrictBool(string text, out bool value)
+    {
+        if (text.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+            text.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            text == "1")
+        {
+            value = true;
+            return true;
+        }
+        if (text.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+            text.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+            text == "0")
+        {
+            value = false;
+            return true;
+        }
+        value = false;
+        return false;
     }
 }

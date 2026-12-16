@@ -14,8 +14,8 @@ namespace LivingEcosystem.Bridge;
 
 /// <summary>
 /// Layer 2 (World Bridge): Connects Layer 1 StrategicSimulationEngine to MeitouClient hooks.
-/// Fixes C1 (per-world thread-safe DialogueReadout), C2 (UI prefs excluded from StateHasher),
-/// C3 (_loadedFromModSave for vanilla saves), A1 (monotonic event sequence), A2 (bounded trade radius + FCS lookup + throttled logging).
+/// Fixes C2 (live ItemInstance + PascalCase FCS index), C3 (live Kenshi TownSite coordinate hydration),
+/// M1 (no host-thread UI preference controlling world.Post inside tick), M3 (atomic Read), M6 (safe Next/Previous bounds).
 /// </summary>
 public sealed class LivingEcosystemSystem :
     ITickSystem,
@@ -33,8 +33,8 @@ public sealed class LivingEcosystemSystem :
 
     private readonly StrategicSimulationEngine _engine;
     private readonly EcosystemLogger _logger;
-    private readonly LivingEcosystemUiPreferences _uiPrefs;
     private readonly IReadOnlyDictionary<string, CommodityCategory> _itemCategoryLookup;
+    private readonly IReadOnlyDictionary<string, (float X, float Z)> _liveTownCoordinates;
     private readonly Action<World, LivingEcosystemSystem>? _onWorldReady;
 
     // Simulation state (hashed & deterministic)
@@ -44,7 +44,6 @@ public sealed class LivingEcosystemSystem :
 
     // Non-simulation runtime state (not hashed)
     private bool _loadedFromModSave;
-    private long _lastPostedEventSequence;
     private volatile DialogueReadout _dialogueReadout = DialogueReadout.Empty;
     private volatile string? _lastLoggedPriceKey;
 
@@ -55,13 +54,13 @@ public sealed class LivingEcosystemSystem :
     public LivingEcosystemSystem(
         LivingEcosystemSettings initialSettings,
         EcosystemLogger logger,
-        LivingEcosystemUiPreferences uiPrefs,
         IReadOnlyDictionary<string, CommodityCategory>? itemCategoryLookup = null,
+        IReadOnlyDictionary<string, (float X, float Z)>? liveTownCoordinates = null,
         Action<World, LivingEcosystemSystem>? onWorldReady = null)
     {
         _logger = logger;
-        _uiPrefs = uiPrefs;
         _itemCategoryLookup = itemCategoryLookup ?? new Dictionary<string, CommodityCategory>(StringComparer.Ordinal);
+        _liveTownCoordinates = liveTownCoordinates ?? new Dictionary<string, (float X, float Z)>(StringComparer.Ordinal);
         _onWorldReady = onWorldReady;
         _engine = new StrategicSimulationEngine(logger: logger);
         _strategicTickInterval = Math.Max(1, initialSettings.StrategicTickInterval);
@@ -71,21 +70,19 @@ public sealed class LivingEcosystemSystem :
 
     public void Ready(World world, bool fromSave)
     {
-        // Fixes C3: Adopt world.Seed whenever no prior living_ecosystem.dat was loaded (new game OR first load of a vanilla save)
         if (!_loadedFromModSave)
         {
             _engine.State.WorldSeed = (ulong)world.Seed;
         }
 
-        _lastPostedEventSequence = _engine.State.RecentEvents.Count > 0
-            ? _engine.State.RecentEvents[^1].Sequence
-            : 0;
+        // Fixes C3: Hydrate exact live Kenshi world (X, Z) coordinates from PopulationData.Sites
+        int hydrated = HydrateLiveTownCoordinates();
 
         RefreshDialogueReadout();
         _onWorldReady?.Invoke(world, this);
 
         _logger.Info(_engine.State.StrategicTick, LogSegment.Bridge, "WorldReady",
-            $"World initialized (fromSave={fromSave}, loadedModData={_loadedFromModSave}, seed=0x{_engine.State.WorldSeed:X16})",
+            $"World initialized (fromSave={fromSave}, loadedModData={_loadedFromModSave}, hydratedTowns={hydrated}/{_engine.State.Towns.Count}, seed=0x{_engine.State.WorldSeed:X16})",
             $"Towns={_engine.State.Towns.Count}, Factions={_engine.State.Factions.Count}");
     }
 
@@ -103,7 +100,6 @@ public sealed class LivingEcosystemSystem :
                     {
                         _engine.StepStrategicTick();
                     }
-                    FlushNewEventsToHud(world);
                     stateChanged = true;
                     break;
 
@@ -119,7 +115,6 @@ public sealed class LivingEcosystemSystem :
                     _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "AttemptVassalageCommand",
                         $"Vassalage {vassal.OverlordId} -> {vassal.TargetId} (pragmatic={vassal.Pragmatic})", res.ToString());
                     world.Post($"[LivingEcosystem] Vassalage ({vassal.OverlordId} -> {vassal.TargetId}): {res}");
-                    FlushNewEventsToHud(world);
                     stateChanged = true;
                     break;
 
@@ -138,7 +133,6 @@ public sealed class LivingEcosystemSystem :
                     world.Post(found
                         ? $"[LivingEcosystem] Counter-espionage uncovered a coup plot in {inspect.VassalId}!"
                         : $"[LivingEcosystem] Inspection of {inspect.VassalId} found no active plot.");
-                    FlushNewEventsToHud(world);
                     stateChanged = true;
                     break;
 
@@ -146,7 +140,6 @@ public sealed class LivingEcosystemSystem :
                     bool ok = EconomyEngine.InterceptCaravan(_engine.State, intercept.OrderId, intercept.Reason, _logger, removeImmediately: true);
                     _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "InterceptCaravanCommand",
                         $"Intercept caravan #{intercept.OrderId} ({intercept.Reason})", $"Success={ok}");
-                    if (ok) FlushNewEventsToHud(world);
                     stateChanged = true;
                     break;
 
@@ -190,58 +183,36 @@ public sealed class LivingEcosystemSystem :
         _slowWorldCounter = 0;
         _engine.StepStrategicTick();
         RefreshDialogueReadout();
-        FlushNewEventsToHud(world);
-    }
-
-    /// <summary>
-    /// Fixes A1: Tracks monotonic EcosystemEvent.Sequence so HUD never stops posting after buffer wraps at 256 events.
-    /// </summary>
-    private void FlushNewEventsToHud(World world)
-    {
-        var events = _engine.State.RecentEvents;
-        if (events.Count == 0) return;
-
-        bool postToHud = _uiPrefs.PostMajorEvents;
-        for (int i = 0; i < events.Count; i++)
-        {
-            var ev = events[i];
-            if (ev.Sequence <= _lastPostedEventSequence) continue;
-
-            _lastPostedEventSequence = ev.Sequence;
-            if (!postToHud) continue;
-
-            if (ev.Kind is EcosystemEventKind.TownConquered
-                or EcosystemEventKind.TownRazed
-                or EcosystemEventKind.FactionEradicated
-                or EcosystemEventKind.CoordinatedCoup
-                or EcosystemEventKind.FactionsUnified
-                or EcosystemEventKind.ContainmentCoalition
-                or EcosystemEventKind.PunitiveExpedition
-                or EcosystemEventKind.CaravanIntercepted)
-            {
-                world.Post($"[LivingEcosystem] {ev.Summary}");
-            }
-        }
     }
 
     /// <summary>
     /// Section 2.1.3: Dynamic shop price scaling driven by local town supply/demand.
-    /// Fixes A2: Bounded radius (4000u), FCS lookup table + Kenshi item classifier, and throttled debug logging.
+    /// Fixes C2 (live ItemInstance + PascalCase FCS lookup) and M6 (safe Next/Previous bounds).
     /// </summary>
     public long Price(World world, in TradeDeal deal, long price)
     {
         if (!_enableDynamicPrices || price <= 0) return price;
 
         TownState? town = null;
-        if (world.Characters.TryResolveNext(deal.Customer, out int slot))
+        if (world.Characters.TryResolveNext(deal.Customer, out int slot) && slot >= 0)
         {
-            var pos = world.Characters.Previous[slot].Position;
-            town = TradePricingHelper.FindClosestTownWithinRadius(_engine.State, pos.X, pos.Z);
+            var nextArr = world.Characters.Next;
+            var prevArr = world.Characters.Previous;
+            if (slot < nextArr.Length)
+            {
+                var pos = nextArr[slot].Position;
+                town = TradePricingHelper.FindClosestTownWithinRadius(_engine.State, pos.X, pos.Z);
+            }
+            else if (slot < prevArr.Length)
+            {
+                var pos = prevArr[slot].Position;
+                town = TradePricingHelper.FindClosestTownWithinRadius(_engine.State, pos.X, pos.Z);
+            }
         }
 
         if (town is null) return price;
 
-        var category = ResolveItemCategory(deal.Record);
+        var category = ResolveItemCategory(deal);
         double mult = town.GetPriceMultiplier(category);
         long adjusted = Math.Max(1L, (long)Math.Round(price * mult));
 
@@ -265,9 +236,6 @@ public sealed class LivingEcosystemSystem :
         return OffscreenFightVerdict.Fight;
     }
 
-    /// <summary>
-    /// Section 2.2.2: Detects when a physical caravan platoon tagged with le_caravan_<id> is destroyed.
-    /// </summary>
     public void PlatoonChanged(World world, in PlatoonNotice notice)
     {
         if (notice.Kind != PlatoonEvent.Removed) return;
@@ -298,7 +266,6 @@ public sealed class LivingEcosystemSystem :
 
     public void Hash(ref StateHasher h)
     {
-        // Fixes C2: Only deterministic simulation fields enter StateHasher (no UI, HUD, or logger settings).
         h.Add(_slowWorldCounter);
         h.Add(_strategicTickInterval);
         h.Add(_enableDynamicPrices);
@@ -331,13 +298,13 @@ public sealed class LivingEcosystemSystem :
         try
         {
             using var br = new BinaryReader(s, System.Text.Encoding.UTF8, leaveOpen: true);
-            _slowWorldCounter = br.ReadInt32();
+            // Fixes M3: Atomic read — validate full payload before mutating any instance field
+            int parsedCounter = Math.Max(0, br.ReadInt32());
             var loaded = StrategicSaveSerializer.Read(br);
+
+            _slowWorldCounter = parsedCounter;
             _engine.ReplaceState(loaded);
             _loadedFromModSave = true;
-            _lastPostedEventSequence = _engine.State.RecentEvents.Count > 0
-                ? _engine.State.RecentEvents[^1].Sequence
-                : 0;
             RefreshDialogueReadout();
             _logger.Info(_engine.State.StrategicTick, LogSegment.SaveLoad, "SaveData.Read",
                 $"Restored isolated mod save (Tick={_engine.State.StrategicTick}, Towns={_engine.State.Towns.Count})",
@@ -350,13 +317,39 @@ public sealed class LivingEcosystemSystem :
         }
     }
 
-    private CommodityCategory ResolveItemCategory(string? recordId)
+    private int HydrateLiveTownCoordinates()
     {
-        if (!string.IsNullOrEmpty(recordId) && _itemCategoryLookup.TryGetValue(recordId, out var mapped))
+        if (_liveTownCoordinates.Count == 0) return 0;
+
+        int updated = 0;
+        foreach (var town in _engine.State.Towns.Values)
+        {
+            string key = ItemCategoryMapper.NormalizeTownKey(town.Name);
+            if (_liveTownCoordinates.TryGetValue(key, out var pos) ||
+                (town.TownId == "fishing_village" && _liveTownCoordinates.TryGetValue("fishingvillage", out pos)))
+            {
+                if (float.IsFinite(pos.X) && float.IsFinite(pos.Z))
+                {
+                    town.X = pos.X;
+                    town.Z = pos.Z;
+                    updated++;
+                }
+            }
+        }
+        return updated;
+    }
+
+    private CommodityCategory ResolveItemCategory(in TradeDeal deal)
+    {
+        if (ItemCategoryMapper.ClassifyLiveItem(deal.Item) is { } liveCat)
+        {
+            return liveCat;
+        }
+        if (!string.IsNullOrEmpty(deal.Record) && _itemCategoryLookup.TryGetValue(deal.Record, out var mapped))
         {
             return mapped;
         }
-        return TradePricingHelper.ClassifyItem(recordId);
+        return TradePricingHelper.ClassifyItem(deal.Record);
     }
 
     private void RefreshDialogueReadout()

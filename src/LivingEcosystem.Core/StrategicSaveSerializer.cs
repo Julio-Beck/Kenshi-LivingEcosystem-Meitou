@@ -5,10 +5,12 @@ namespace LivingEcosystem.Core;
 /// <summary>
 /// Section 1.1.1: Isolated binary serializer for MeitouClient's IModSaveData (meitou-mods/living_ecosystem.dat).
 /// Leaves vanilla Kenshi save files completely untouched.
+/// Fixes M3: Strict validation of counts, enums, finite coordinates/numbers, and sorted string lists on Read.
 /// </summary>
 public static class StrategicSaveSerializer
 {
     private const int FormatVersion = 1;
+    private const int MaxCollectionCount = 100_000;
 
     public static void Write(StrategicWorldState state, BinaryWriter w)
     {
@@ -109,11 +111,11 @@ public static class StrategicSaveSerializer
         {
             WorldSeed = r.ReadUInt64(),
             StrategicTick = r.ReadUInt64(),
-            NextCaravanOrderId = r.ReadInt64(),
-            RegionalBanditryBonus = r.ReadDouble()
+            NextCaravanOrderId = Math.Max(1L, r.ReadInt64()),
+            RegionalBanditryBonus = Math.Clamp(ReadFiniteDouble(r, "RegionalBanditryBonus"), 0.0, 100.0)
         };
 
-        int factionCount = r.ReadInt32();
+        int factionCount = ReadValidatedCount(r, "Factions");
         for (int i = 0; i < factionCount; i++)
         {
             var f = new FactionState
@@ -121,39 +123,39 @@ public static class StrategicSaveSerializer
                 FactionId = r.ReadString(),
                 Name = r.ReadString(),
                 Traits = (FactionTraits)r.ReadUInt32(),
-                Cats = r.ReadInt64(),
-                Supplies = r.ReadDouble(),
-                Manpower = r.ReadInt32(),
-                TechLevel = r.ReadInt32(),
-                GovernanceCap = r.ReadInt32(),
-                Overextension = r.ReadDouble(),
-                DesperationIndex = r.ReadDouble(),
-                GlobalThreatIndex = r.ReadDouble(),
+                Cats = Math.Max(0L, r.ReadInt64()),
+                Supplies = Math.Clamp(ReadFiniteDouble(r, "Supplies"), 0.0, 100_000.0),
+                Manpower = Math.Max(0, r.ReadInt32()),
+                TechLevel = Math.Clamp(r.ReadInt32(), 1, 20),
+                GovernanceCap = Math.Clamp(r.ReadInt32(), 1, 100),
+                Overextension = Math.Clamp(ReadFiniteDouble(r, "Overextension"), 0.0, 100.0),
+                DesperationIndex = Math.Clamp(ReadFiniteDouble(r, "DesperationIndex"), 0.0, 100.0),
+                GlobalThreatIndex = Math.Clamp(ReadFiniteDouble(r, "GlobalThreatIndex"), 0.0, 100.0),
                 ActiveCrisisMeasures = (CrisisMeasures)r.ReadUInt32(),
                 IsEradicated = r.ReadBoolean(),
-                CommandChainAlive = r.ReadInt32()
+                CommandChainAlive = Math.Max(0, r.ReadInt32())
             };
             string overlord = r.ReadString();
             f.OverlordFactionId = string.IsNullOrEmpty(overlord) ? null : overlord;
             f.IsFalseSubmission = r.ReadBoolean();
-            f.ClandestineWeaponStock = r.ReadDouble();
-            f.ClandestinePrepProgress = r.ReadDouble();
+            f.ClandestineWeaponStock = Math.Clamp(ReadFiniteDouble(r, "ClandestineWeaponStock"), 0.0, 100.0);
+            f.ClandestinePrepProgress = Math.Clamp(ReadFiniteDouble(r, "ClandestinePrepProgress"), 0.0, 100.0);
             f.PlotUncoveredByOverlord = r.ReadBoolean();
-            f.PoliticalHostagesHeldByOverlord = r.ReadInt32();
+            f.PoliticalHostagesHeldByOverlord = Math.Max(0, r.ReadInt32());
             f.OverlordGarrisonPresent = r.ReadBoolean();
             f.TaxReliefActive = r.ReadBoolean();
-            f.TrustWithOverlord = r.ReadDouble();
-            f.TicksAtMaxTrust = r.ReadInt32();
+            f.TrustWithOverlord = Math.Clamp(ReadFiniteDouble(r, "TrustWithOverlord"), 0.0, 100.0);
+            f.TicksAtMaxTrust = Math.Max(0, r.ReadInt32());
 
-            ReadStringList(r, f.ActiveWars);
-            ReadStringList(r, f.ActiveAlliances);
-            ReadStringList(r, f.TradeSanctionsAgainst);
-            ReadStringList(r, f.VassalFactionIds);
+            ReadSortedStringList(r, f.ActiveWars);
+            ReadSortedStringList(r, f.ActiveAlliances);
+            ReadSortedStringList(r, f.TradeSanctionsAgainst);
+            ReadSortedStringList(r, f.VassalFactionIds);
 
             state.Factions[f.FactionId] = f;
         }
 
-        int townCount = r.ReadInt32();
+        int townCount = ReadValidatedCount(r, "Towns");
         for (int i = 0; i < townCount; i++)
         {
             var t = new TownState
@@ -162,42 +164,52 @@ public static class StrategicSaveSerializer
                 Name = r.ReadString(),
                 OwnerFactionId = r.ReadString(),
                 OriginalCultureFactionId = r.ReadString(),
-                X = r.ReadSingle(),
-                Z = r.ReadSingle(),
+                X = ReadFiniteSingle(r, "Town.X"),
+                Z = ReadFiniteSingle(r, "Town.Z"),
                 IsCapital = r.ReadBoolean(),
                 IsRazed = r.ReadBoolean(),
                 IsUnderSiege = r.ReadBoolean(),
                 IsHarshEnvironment = r.ReadBoolean(),
-                Population = r.ReadInt32(),
-                GarrisonStrength = r.ReadInt32(),
-                GarrisonMax = r.ReadInt32(),
-                GarrisonQuality = r.ReadDouble(),
-                Unrest = r.ReadDouble(),
-                InfrastructureLevel = r.ReadInt32()
+                Population = Math.Max(0, r.ReadInt32()),
+                GarrisonStrength = Math.Max(0, r.ReadInt32()),
+                GarrisonMax = Math.Max(1, r.ReadInt32()),
+                GarrisonQuality = Math.Clamp(ReadFiniteDouble(r, "GarrisonQuality"), 0.0, 100.0),
+                Unrest = Math.Clamp(ReadFiniteDouble(r, "Unrest"), 0.0, 100.0),
+                InfrastructureLevel = Math.Clamp(r.ReadInt32(), 1, 10)
             };
             for (int c = 0; c < TownState.CommodityCount; c++)
             {
-                t.Stockpiles[c] = r.ReadDouble();
-                t.BaseDemand[c] = r.ReadDouble();
-                t.ProductionRate[c] = r.ReadDouble();
+                t.Stockpiles[c] = Math.Max(0.0, ReadFiniteDouble(r, "Stockpile"));
+                t.BaseDemand[c] = Math.Max(1.0, ReadFiniteDouble(r, "BaseDemand"));
+                t.ProductionRate[c] = Math.Max(0.0, ReadFiniteDouble(r, "ProductionRate"));
             }
             state.Towns[t.TownId] = t;
         }
 
-        int caravanCount = r.ReadInt32();
+        int caravanCount = ReadValidatedCount(r, "Caravans");
         for (int i = 0; i < caravanCount; i++)
         {
+            long orderId = r.ReadInt64();
+            string factionId = r.ReadString();
+            string originId = r.ReadString();
+            string destId = r.ReadString();
+            byte rawCommodity = r.ReadByte();
+            if (!Enum.IsDefined(typeof(CommodityCategory), rawCommodity))
+            {
+                throw new InvalidDataException($"Invalid CommodityCategory byte in save data: {rawCommodity}");
+            }
+
             state.ActiveCaravans.Add(new CaravanOrder
             {
-                OrderId = r.ReadInt64(),
-                FactionId = r.ReadString(),
-                OriginTownId = r.ReadString(),
-                DestinationTownId = r.ReadString(),
-                Commodity = (CommodityCategory)r.ReadByte(),
-                Quantity = r.ReadDouble(),
-                ExpectedProfit = r.ReadDouble(),
-                Distance = r.ReadDouble(),
-                Progress = r.ReadDouble(),
+                OrderId = orderId,
+                FactionId = factionId,
+                OriginTownId = originId,
+                DestinationTownId = destId,
+                Commodity = (CommodityCategory)rawCommodity,
+                Quantity = Math.Max(0.0, ReadFiniteDouble(r, "Caravan.Quantity")),
+                ExpectedProfit = Math.Max(0.0, ReadFiniteDouble(r, "Caravan.ExpectedProfit")),
+                Distance = Math.Max(1.0, ReadFiniteDouble(r, "Caravan.Distance")),
+                Progress = Math.Clamp(ReadFiniteDouble(r, "Caravan.Progress"), 0.0, 1.0),
                 IsIntercepted = r.ReadBoolean(),
                 IsCompleted = r.ReadBoolean(),
                 LinkedPlatoonTag = r.ReadString()
@@ -207,15 +219,48 @@ public static class StrategicSaveSerializer
         return state;
     }
 
+    private static int ReadValidatedCount(BinaryReader r, string name)
+    {
+        int count = r.ReadInt32();
+        if (count < 0 || count > MaxCollectionCount)
+        {
+            throw new InvalidDataException($"Invalid {name} count in save data: {count}");
+        }
+        return count;
+    }
+
+    private static double ReadFiniteDouble(BinaryReader r, string field)
+    {
+        double v = r.ReadDouble();
+        if (!double.IsFinite(v))
+        {
+            throw new InvalidDataException($"Non-finite double value for {field} in save data.");
+        }
+        return v;
+    }
+
+    private static float ReadFiniteSingle(BinaryReader r, string field)
+    {
+        float v = r.ReadSingle();
+        if (!float.IsFinite(v))
+        {
+            throw new InvalidDataException($"Non-finite float value for {field} in save data.");
+        }
+        return v;
+    }
+
     private static void WriteStringList(BinaryWriter w, List<string> list)
     {
         w.Write(list.Count);
         foreach (var s in list) w.Write(s);
     }
 
-    private static void ReadStringList(BinaryReader r, List<string> list)
+    private static void ReadSortedStringList(BinaryReader r, List<string> list)
     {
-        int count = r.ReadInt32();
-        for (int i = 0; i < count; i++) list.Add(r.ReadString());
+        int count = ReadValidatedCount(r, "StringList");
+        for (int i = 0; i < count; i++)
+        {
+            FactionState.AddSortedUnique(list, r.ReadString());
+        }
     }
 }

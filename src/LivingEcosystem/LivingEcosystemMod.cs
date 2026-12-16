@@ -4,7 +4,6 @@ using LivingEcosystem.Bridge;
 using LivingEcosystem.Commands;
 using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
-using LivingEcosystem.Core.Systems;
 using LivingEcosystem.Snapshots;
 using LivingEcosystem.Ui;
 using Meitou.Modding;
@@ -14,9 +13,9 @@ namespace LivingEcosystem;
 
 /// <summary>
 /// Entry point for the LivingEcosystem MeitouClient Code Mod (API v4+, .NET 11).
-/// Fixes C1 (per-World ConditionalWeakTable + immutable DialogueReadout),
-/// C2 (SyncSettingsCommand only on simulation changes), A2 (pre-indexed FCS item category table),
-/// M4 (le-vassal-policy command), and B1 (console/F10 logger sync with settings).
+/// Fixes C1 (valid Header+SubGroup settings), C2 (PascalCase FcsRecordType + BaseName item index),
+/// C3 (live Kenshi TownSite coordinate hydration), M1 (client-side AddFrame HUD notify + Tick = c.Tick),
+/// M2 (ModSetting.Set persistence), M5 (strict CLI parsers), and B1/B2 (single-snapshot export & clamped output).
 /// </summary>
 public sealed class LivingEcosystemMod : IMod
 {
@@ -35,44 +34,91 @@ public sealed class LivingEcosystemMod : IMod
 
         int lastSimInterval = settings.StrategicTickInterval;
         bool lastSimDynamicPrices = settings.EnableDynamicPrices;
+        bool syncingFromConsole = false;
 
-        // 2. Build read-only FCS item category lookup once from merged GameDatabase (fixes A2)
+        // 2. Build read-only FCS item category lookup (fixes C2) & live Kenshi town coordinates (fixes C3)
         var itemLookup = BuildItemCategoryLookup(c, logger);
+        var townCoords = BuildLiveTownCoordinates(c, logger);
 
         logger.Info(0, LogSegment.Core, "Initialize",
-            $"Initializing LivingEcosystem (ModFolder='{c.Folder}', IndexedItems={itemLookup.Count})",
+            $"Initializing LivingEcosystem (ModFolder='{c.Folder}', IndexedItems={itemLookup.Count}, LiveTownSites={townCoords.Count})",
             logger.FormatStatus());
 
         group.Changed += _ =>
         {
+            if (syncingFromConsole) return;
+
             settings.ApplyTo(logger, uiPrefs);
             logger.Info(0, LogSegment.Commands, "SettingsChanged", "Updated mod settings", logger.FormatStatus());
 
-            // Fixes C2: Only push a simulation command when simulation-affecting settings actually changed
+            // Fixes C2 & M1: Only enqueue simulation command on sim setting change, using live c.Tick
             if (settings.StrategicTickInterval != lastSimInterval ||
                 settings.EnableDynamicPrices != lastSimDynamicPrices)
             {
                 lastSimInterval = settings.StrategicTickInterval;
                 lastSimDynamicPrices = settings.EnableDynamicPrices;
-                c.Enqueue(new SyncSettingsCommand(lastSimInterval, lastSimDynamicPrices) { Tick = 0 });
+                c.Enqueue(new SyncSettingsCommand(lastSimInterval, lastSimDynamicPrices) { Tick = c.Tick });
             }
         };
 
-        // 3. Per-World system lookup table for multi-world / mod-check isolation (fixes C1)
+        void PersistLoggerSettings()
+        {
+            syncingFromConsole = true;
+            try
+            {
+                settings.SyncFromLogger(logger, group);
+            }
+            finally
+            {
+                syncingFromConsole = false;
+            }
+        }
+
+        // 3. Per-World system lookup table for multi-world / mod-check isolation
         var worldSystems = new ConditionalWeakTable<World, LivingEcosystemSystem>();
         c.AddSystem("ecosystem", _ =>
             new LivingEcosystemSystem(
                 settings,
                 logger,
-                uiPrefs,
                 itemLookup,
+                townCoords,
                 onWorldReady: (w, sys) => worldSystems.AddOrUpdate(w, sys)),
             SystemAnchor.AfterPart(StandardParts.Combat));
 
         // 4. Register Layer 3 UI Extension (Geopolitical Map Markers & Tooltips)
         c.AddUi(new LivingEcosystemUiExtension(logger, uiPrefs));
 
-        // 5. Register Thread-Safe Dialogue Conditions (IDs 1100+, above reserved 1000..1006) (fixes C1)
+        // 5. Client-side HUD notifications on host thread via AddFrame (fixes M1: 100% deterministic!)
+        long lastNotifiedSequence = 0;
+        ulong lastNotifiedTick = 0;
+        c.AddFrame(frame =>
+        {
+            var snap = frame.Snapshot?.Extra<EcosystemSnapshot>();
+            if (snap is null || snap.MajorEvents.Count == 0) return;
+
+            // Reset sequence tracker if a new/earlier world or save was loaded
+            if (snap.StrategicTick < lastNotifiedTick)
+            {
+                lastNotifiedSequence = snap.MajorEvents[^1].Sequence;
+                lastNotifiedTick = snap.StrategicTick;
+                return;
+            }
+            lastNotifiedTick = snap.StrategicTick;
+
+            bool notifyEnabled = uiPrefs.PostMajorEvents;
+            for (int i = 0; i < snap.MajorEvents.Count; i++)
+            {
+                var ev = snap.MajorEvents[i];
+                if (ev.Sequence <= lastNotifiedSequence) continue;
+                lastNotifiedSequence = ev.Sequence;
+                if (notifyEnabled)
+                {
+                    frame.Notify($"[LivingEcosystem] {ev.Summary}", error: false);
+                }
+            }
+        });
+
+        // 6. Register Thread-Safe Dialogue Conditions (IDs 1100+, above reserved 1000..1006)
         c.AddDialogueCondition(1100, check =>
         {
             var readout = worldSystems.TryGetValue(check.World, out var sys)
@@ -102,7 +148,7 @@ public sealed class LivingEcosystemMod : IMod
             act.World.Post("[LivingEcosystem] Diplomatic dialogue effect triggered.");
         });
 
-        // 6. Register F10 Debug Menu Commands for quick in-game testing
+        // 7. Register F10 Debug Menu Commands for quick in-game testing
         c.AddDebugCommand("LE: Step 1 Strategic Tick", d =>
         {
             d.Enqueue(new ForceStrategicTickCommand(1) { Tick = d.Tick });
@@ -134,7 +180,7 @@ public sealed class LivingEcosystemMod : IMod
         c.AddDebugCommand("LE: Toggle Logging (On/Off)", _ =>
         {
             logger.Enabled = !logger.Enabled;
-            settings.SyncFromLogger(logger);
+            PersistLoggerSettings();
             return $"Logging {(logger.Enabled ? "ENABLED" : "DISABLED")} ({logger.Count} buffered).";
         }, hasField: false);
 
@@ -143,10 +189,10 @@ public sealed class LivingEcosystemMod : IMod
             return ExportDiagnosticBundle(logger, c.Folder, null);
         }, hasField: false);
 
-        // 7. Register Developer Console Commands for Simulation & Diplomacy
+        // 8. Register Developer Console Commands for Simulation & Diplomacy
         c.AddConsoleCommand("le-status", "le-status", "Show LivingEcosystem strategic summary and recent events.", ctx =>
         {
-            var snap = ctx.Snapshot.Extra<EcosystemSnapshot>();
+            var snap = ctx.Snapshot?.Extra<EcosystemSnapshot>();
             if (snap is null) return "LivingEcosystem snapshot not ready yet.";
             var sb = new StringBuilder();
             sb.AppendLine(snap.Summary);
@@ -157,19 +203,19 @@ public sealed class LivingEcosystemMod : IMod
 
         c.AddConsoleCommand("le-towns", "le-towns", "List all towns, owners, garrisons, prices, and unrest.", ctx =>
         {
-            var snap = ctx.Snapshot.Extra<EcosystemSnapshot>();
+            var snap = ctx.Snapshot?.Extra<EcosystemSnapshot>();
             if (snap is null) return "LivingEcosystem snapshot not ready yet.";
             var sb = new StringBuilder();
             foreach (var t in snap.Towns)
             {
-                sb.AppendLine($"{t.TownId,-16} | {t.OwnerFactionId,-14} | Gar {t.GarrisonStrength,3}/{t.GarrisonMax,-3} ({t.EquipmentTier}) | Food {t.FoodPriceMult:F2}x | Med {t.MedPriceMult:F2}x | Unrest {t.Unrest:F0}%{(t.IsUnderSiege ? " [SIEGE]" : "")}{(t.IsRazed ? " [RAZED]" : "")}");
+                sb.AppendLine($"{t.TownId,-16} | {t.OwnerFactionId,-14} | ({t.X,6:F0},{t.Z,6:F0}) | Gar {t.GarrisonStrength,3}/{t.GarrisonMax,-3} ({t.EquipmentTier}) | Food {t.FoodPriceMult:F2}x | Med {t.MedPriceMult:F2}x | Unrest {t.Unrest:F0}%{(t.IsUnderSiege ? " [SIEGE]" : "")}{(t.IsRazed ? " [RAZED]" : "")}");
             }
             return sb.ToString();
         });
 
         c.AddConsoleCommand("le-factions", "le-factions", "List all factions, war pools, desperation, crisis protocols, and vassals.", ctx =>
         {
-            var snap = ctx.Snapshot.Extra<EcosystemSnapshot>();
+            var snap = ctx.Snapshot?.Extra<EcosystemSnapshot>();
             if (snap is null) return "LivingEcosystem snapshot not ready yet.";
             var sb = new StringBuilder();
             foreach (var f in snap.Factions)
@@ -182,11 +228,12 @@ public sealed class LivingEcosystemMod : IMod
             return sb.ToString();
         });
 
-        c.AddConsoleCommand("le-tick", "le-tick [count]", "Advance the strategic simulation by N ticks (default 1).", ctx =>
+        c.AddConsoleCommand("le-tick", "le-tick [count]", "Advance the strategic simulation by N ticks (1..100, default 1).", ctx =>
         {
-            int n = ctx.Arguments.Count > 0 && int.TryParse(ctx.Arguments[0], out var parsed) ? parsed : 1;
-            ctx.Enqueue(new ForceStrategicTickCommand(n) { Tick = ctx.Tick });
-            return $"Queued {n} strategic tick(s).";
+            int raw = ctx.Arguments.Count > 0 && int.TryParse(ctx.Arguments[0], out var parsed) ? parsed : 1;
+            int clamped = Math.Clamp(raw, 1, 100);
+            ctx.Enqueue(new ForceStrategicTickCommand(clamped) { Tick = ctx.Tick });
+            return $"Queued {clamped} strategic tick(s).";
         });
 
         c.AddConsoleCommand("le-war", "le-war <factionA> <factionB>", "Declare war between two factions.", ctx =>
@@ -225,20 +272,20 @@ public sealed class LivingEcosystemMod : IMod
             return $"Queued caravan interception for order #{id}.";
         });
 
-        // 8. Diagnostic Logging & Export Console Commands (synced with Settings via B1 fix)
+        // 9. Diagnostic Logging & Export Console Commands (persisted via ModSetting.Set & strict parsers)
         c.AddConsoleCommand("le-log-status", "le-log-status", "Show logging state, level, enabled segments, and buffer count.", _ => logger.FormatStatus());
 
         c.AddConsoleCommand("le-log-on", "le-log-on", "Enable diagnostic logging globally.", _ =>
         {
             logger.Enabled = true;
-            settings.SyncFromLogger(logger);
+            PersistLoggerSettings();
             return $"Logging ENABLED. {logger.FormatStatus()}";
         });
 
         c.AddConsoleCommand("le-log-off", "le-log-off", "Disable diagnostic logging globally.", _ =>
         {
             logger.Enabled = false;
-            settings.SyncFromLogger(logger);
+            PersistLoggerSettings();
             return "Logging DISABLED.";
         });
 
@@ -247,17 +294,20 @@ public sealed class LivingEcosystemMod : IMod
             if (ctx.Arguments.Count < 1 || !EcosystemLogger.TryParseLevel(ctx.Arguments[0], out var lvl))
                 return "Usage: le-log-level <Debug|Info|Warning|Error>";
             logger.MinimumLevel = lvl;
-            settings.SyncFromLogger(logger);
+            PersistLoggerSettings();
             return $"Minimum log level set to {lvl}.";
         });
 
         c.AddConsoleCommand("le-log-seg", "le-log-seg <Segment|All> <on|off>", "Enable or disable a specific log segment.", ctx =>
         {
-            if (ctx.Arguments.Count < 2 || !EcosystemLogger.TryParseSegment(ctx.Arguments[0], out var seg))
-                return "Usage: le-log-seg <Core|Economy|War|StrategicAi|Diplomacy|SaveLoad|Bridge|Commands|Dialogue|Ui|All> <on|off>";
-            bool on = ctx.Arguments[1].Equals("on", StringComparison.OrdinalIgnoreCase) || ctx.Arguments[1] == "1" || ctx.Arguments[1].Equals("true", StringComparison.OrdinalIgnoreCase);
+            if (ctx.Arguments.Count < 2 ||
+                !EcosystemLogger.TryParseSegment(ctx.Arguments[0], out var seg) ||
+                !EcosystemLogger.TryParseStrictBool(ctx.Arguments[1], out bool on))
+            {
+                return "Usage: le-log-seg <Core|Economy|War|StrategicAi|Diplomacy|SaveLoad|Bridge|Commands|Dialogue|Ui|All> <on|off|true|false|1|0>";
+            }
             logger.SetSegmentEnabled(seg, on);
-            settings.SyncFromLogger(logger);
+            PersistLoggerSettings();
             return $"Segment {seg} => {(on ? "ON" : "OFF")}. Active: {logger.EnabledSegments}";
         });
 
@@ -265,8 +315,12 @@ public sealed class LivingEcosystemMod : IMod
         {
             int count = ctx.Arguments.Count > 0 && int.TryParse(ctx.Arguments[0], out var n) ? Math.Clamp(n, 1, 200) : 25;
             LogSegment? filter = null;
-            if (ctx.Arguments.Count >= 2 && EcosystemLogger.TryParseSegment(ctx.Arguments[1], out var seg))
+            if (ctx.Arguments.Count >= 2)
+            {
+                if (!EcosystemLogger.TryParseSegment(ctx.Arguments[1], out var seg))
+                    return "Invalid segment. Use: Core|Economy|War|StrategicAi|Diplomacy|SaveLoad|Bridge|Commands|Dialogue|Ui|All";
                 filter = seg;
+            }
 
             var entries = logger.Snapshot(filter, count);
             if (entries.Count == 0) return "No matching log entries in buffer.";
@@ -284,8 +338,12 @@ public sealed class LivingEcosystemMod : IMod
         c.AddConsoleCommand("le-log-export", "le-log-export [txt|json|csv] [path]", "Export LivingEcosystem logs to a file.", ctx =>
         {
             var format = LogExportFormat.Txt;
-            if (ctx.Arguments.Count >= 1 && EcosystemLogger.TryParseExportFormat(ctx.Arguments[0], out var parsedFmt))
+            if (ctx.Arguments.Count >= 1)
+            {
+                if (!EcosystemLogger.TryParseExportFormat(ctx.Arguments[0], out var parsedFmt))
+                    return "Usage: le-log-export <txt|json|csv> [path]";
                 format = parsedFmt;
+            }
 
             string ext = format.ToString().ToLowerInvariant();
             string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
@@ -295,8 +353,9 @@ public sealed class LivingEcosystemMod : IMod
 
             try
             {
-                string saved = logger.ExportToFile(targetPath, format);
-                return $"Exported {logger.Count} log entries ({format}) to: {saved}";
+                var snap = logger.Snapshot();
+                string saved = EcosystemLogger.ExportSnapshotToFile(snap, targetPath, format);
+                return $"Exported {snap.Count} log entries ({format}) to: {saved}";
             }
             catch (Exception ex)
             {
@@ -329,6 +388,9 @@ public sealed class LivingEcosystemMod : IMod
         logger.Info(0, LogSegment.Core, "Initialize", "LivingEcosystem initialization complete.");
     }
 
+    /// <summary>
+    /// Fixes C2: Matches exact PascalCase FcsRecordType values and prefers untranslated BaseName.
+    /// </summary>
     private static IReadOnlyDictionary<string, CommodityCategory> BuildItemCategoryLookup(ModContext c, EcosystemLogger logger)
     {
         var map = new Dictionary<string, CommodityCategory>(StringComparer.Ordinal);
@@ -336,10 +398,9 @@ public sealed class LivingEcosystemMod : IMod
         {
             foreach (var rec in c.Data.Records.Values)
             {
-                string typeName = rec.Type.ToString();
-                if (typeName is "ITEM" or "WEAPON" or "ARMOUR" or "CROSSBOW" or "CONTAINER")
+                if (ItemCategoryMapper.IsIndexableRecordType(rec.Type))
                 {
-                    map[rec.StringId] = TradePricingHelper.ClassifyItem(rec.Name, typeName);
+                    map[rec.StringId] = ItemCategoryMapper.MapFcsRecord(rec.Type, rec.BaseName, rec.Name);
                 }
             }
         }
@@ -350,12 +411,51 @@ public sealed class LivingEcosystemMod : IMod
         return map;
     }
 
+    /// <summary>
+    /// Fixes C3: Extracts exact live Kenshi world (X, Z) coordinates from PopulationData.Sites.
+    /// </summary>
+    private static IReadOnlyDictionary<string, (float X, float Z)> BuildLiveTownCoordinates(ModContext c, EcosystemLogger logger)
+    {
+        var coords = new Dictionary<string, (float X, float Z)>(StringComparer.Ordinal);
+        try
+        {
+            foreach (var site in c.Population.Sites)
+            {
+                if (!float.IsFinite(site.Position.X) || !float.IsFinite(site.Position.Z)) continue;
+
+                string baseName = c.Data.Records.TryGetValue(site.Record.Id, out var rec)
+                    ? rec.BaseName
+                    : site.Record.Name;
+
+                string baseKey = ItemCategoryMapper.NormalizeTownKey(baseName);
+                if (!string.IsNullOrEmpty(baseKey))
+                {
+                    coords.TryAdd(baseKey, (site.Position.X, site.Position.Z));
+                }
+
+                string displayKey = ItemCategoryMapper.NormalizeTownKey(site.Record.Name);
+                if (!string.IsNullOrEmpty(displayKey))
+                {
+                    coords.TryAdd(displayKey, (site.Position.X, site.Position.Z));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.Warn(0, LogSegment.Core, "BuildLiveTownCoordinates", $"Fallback to preset coordinates ({ex.Message})");
+        }
+        return coords;
+    }
+
     private static string GetDefaultExportDir(string modFolder)
     {
         string baseDir = string.IsNullOrWhiteSpace(modFolder) ? Environment.CurrentDirectory : modFolder;
         return Path.Combine(baseDir, "logs_export");
     }
 
+    /// <summary>
+    /// Fixes B1: Captures ONE single log snapshot so TXT, JSON, and CSV exports have identical entry counts under concurrency.
+    /// </summary>
     private static string ExportDiagnosticBundle(EcosystemLogger logger, string modFolder, string? customDir)
     {
         string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
@@ -366,9 +466,10 @@ public sealed class LivingEcosystemMod : IMod
         try
         {
             Directory.CreateDirectory(dir);
-            string txtPath = logger.ExportToFile(Path.Combine(dir, "living_ecosystem.txt"), LogExportFormat.Txt);
-            string jsonPath = logger.ExportToFile(Path.Combine(dir, "living_ecosystem.json"), LogExportFormat.Json);
-            string csvPath = logger.ExportToFile(Path.Combine(dir, "living_ecosystem.csv"), LogExportFormat.Csv);
+            var snapshot = logger.Snapshot();
+            string txtPath = EcosystemLogger.ExportSnapshotToFile(snapshot, Path.Combine(dir, "living_ecosystem.txt"), LogExportFormat.Txt);
+            string jsonPath = EcosystemLogger.ExportSnapshotToFile(snapshot, Path.Combine(dir, "living_ecosystem.json"), LogExportFormat.Json);
+            string csvPath = EcosystemLogger.ExportSnapshotToFile(snapshot, Path.Combine(dir, "living_ecosystem.csv"), LogExportFormat.Csv);
 
             string? meitouLog = FindMeitouLogFile();
             string meitouStatus = "Meitou log.txt not found";
@@ -379,7 +480,7 @@ public sealed class LivingEcosystemMod : IMod
                 meitouStatus = $"Copied Meitou log.txt -> {destMeitou}";
             }
 
-            return $"Diagnostic bundle exported ({logger.Count} mod entries) to: {Path.GetFullPath(dir)}\n" +
+            return $"Diagnostic bundle exported ({snapshot.Count} mod entries) to: {Path.GetFullPath(dir)}\n" +
                    $"  - {txtPath}\n  - {jsonPath}\n  - {csvPath}\n  - {meitouStatus}";
         }
         catch (Exception ex)

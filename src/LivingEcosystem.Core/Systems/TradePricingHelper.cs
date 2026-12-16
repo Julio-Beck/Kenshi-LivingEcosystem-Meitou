@@ -97,6 +97,50 @@ public static class TradePricingHelper
         return CommodityCategory.BuildingMaterials;
     }
 
+    public static CommodityCategory MapFcsRecordName(string? fcsTypeName, string? baseName, string? displayName = null)
+    {
+        if (!string.IsNullOrWhiteSpace(fcsTypeName))
+        {
+            if (fcsTypeName.Equals("Weapon", StringComparison.OrdinalIgnoreCase) ||
+                fcsTypeName.Equals("Armour", StringComparison.OrdinalIgnoreCase) ||
+                fcsTypeName.Equals("Crossbow", StringComparison.OrdinalIgnoreCase))
+            {
+                return CommodityCategory.WeaponsArmour;
+            }
+            if (fcsTypeName.Equals("LimbReplacement", StringComparison.OrdinalIgnoreCase))
+            {
+                return CommodityCategory.Medical;
+            }
+            if (fcsTypeName.Equals("MapItem", StringComparison.OrdinalIgnoreCase))
+            {
+                return CommodityCategory.LuxuryContraband;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseName))
+        {
+            var fromBase = ClassifyItem(baseName, fcsTypeName);
+            if (fromBase != CommodityCategory.BuildingMaterials) return fromBase;
+        }
+
+        return ClassifyItem(displayName ?? baseName, fcsTypeName);
+    }
+
+    public static string NormalizeTownKey(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return string.Empty;
+        Span<char> buf = stackalloc char[name.Length];
+        int len = 0;
+        foreach (char ch in name)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                buf[len++] = char.ToLowerInvariant(ch);
+            }
+        }
+        return new string(buf[..len]);
+    }
+
     private static bool ContainsAny(string text, params string[] needles)
     {
         foreach (var n in needles)

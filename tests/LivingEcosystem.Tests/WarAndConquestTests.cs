@@ -52,12 +52,14 @@ public sealed class WarAndConquestTests
     public void ContainmentCoalition_FormsWhenGlobalThreatIndexSpikes()
     {
         var engine = new StrategicSimulationEngine(KenshiPresetFactory.CreateDefaultWorld());
-        var aggressor = engine.State.Factions["holy_nation"];
+        var aggressor = engine.State.Factions["united_cities"];
         aggressor.GlobalThreatIndex = 85.0;
 
         engine.StepStrategicTick();
 
-        Assert.Contains(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.ContainmentCoalition && e.PrimaryId == "holy_nation");
+        Assert.Contains(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.ContainmentCoalition && e.PrimaryId == "united_cities");
         Assert.True(aggressor.ActiveWars.Count >= 2);
+        Assert.DoesNotContain("traders_guild", aggressor.ActiveWars);
+        Assert.DoesNotContain("dust_bandits", aggressor.ActiveWars);
     }
 }

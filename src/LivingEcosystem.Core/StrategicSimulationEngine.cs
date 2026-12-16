@@ -74,6 +74,18 @@ public sealed class StrategicSimulationEngine
         FactionState.RemoveSorted(a.ActiveAlliances, factionB);
         FactionState.RemoveSorted(b.ActiveAlliances, factionA);
 
+        // Fixes A3: Declaring war between overlord and vassal immediately breaks vassalage
+        if (string.Equals(a.OverlordFactionId, factionB, StringComparison.Ordinal))
+        {
+            FactionState.RemoveSorted(b.VassalFactionIds, factionA);
+            a.ClearVassalageState();
+        }
+        else if (string.Equals(b.OverlordFactionId, factionA, StringComparison.Ordinal))
+        {
+            FactionState.RemoveSorted(a.VassalFactionIds, factionB);
+            b.ClearVassalageState();
+        }
+
         Logger.Info(State.StrategicTick, LogSegment.War, "DeclareWar",
             $"War declared between {a.Name} ({factionA}) and {b.Name} ({factionB})", "AtWar=true");
     }
@@ -103,7 +115,10 @@ public sealed class StrategicSimulationEngine
 }
 
 /// <summary>
-/// Seeds a canonical Kenshi geopolitical baseline for immediate testing and world bridging.
+/// Seeds a canonical Kenshi geopolitical baseline for headless tests and startup fallback.
+/// Fixes C3: Coordinates use Kenshi/Ogre3D orientation (North = -Z, South = +Z) and are
+/// hydrated with exact live TownSite coordinates at runtime from MeitouClient's PopulationData.Sites.
+/// Fixes A2: Balanced food/medical production prevents irreversible 100-tick global famine death spiral.
 /// </summary>
 public static class KenshiPresetFactory
 {
@@ -153,21 +168,21 @@ public static class KenshiPresetFactory
         FactionState.AddSortedUnique(state.Factions["holy_nation"].ActiveWars, "flotsam_ninjas");
         FactionState.AddSortedUnique(state.Factions["flotsam_ninjas"].ActiveWars, "holy_nation");
 
-        // Iconic Kenshi towns (approximate world coordinates)
-        AddTown(state, "blister_hill", "Blister Hill", "holy_nation", -12000f, 18000f, isCapital: true, pop: 220, garrison: 95, foodProd: 55, medProd: 18);
-        AddTown(state, "stack", "Stack", "holy_nation", -19000f, 4000f, isCapital: false, pop: 150, garrison: 65, foodProd: 40, medProd: 12);
-        AddTown(state, "bad_teeth", "Bad Teeth", "holy_nation", -6000f, 5000f, isCapital: false, pop: 130, garrison: 60, foodProd: 38, medProd: 10);
+        // Iconic Kenshi towns (North = -Z, South = +Z; exact coordinates hydrated from PopulationData.Sites in-game)
+        AddTown(state, "blister_hill", "Blister Hill", "holy_nation", -12000f, -18000f, isCapital: true, pop: 220, garrison: 95, foodProd: 65, medProd: 22);
+        AddTown(state, "stack", "Stack", "holy_nation", -19000f, -4000f, isCapital: false, pop: 150, garrison: 65, foodProd: 44, medProd: 16);
+        AddTown(state, "bad_teeth", "Bad Teeth", "holy_nation", -6000f, -5000f, isCapital: false, pop: 130, garrison: 60, foodProd: 42, medProd: 14);
 
-        AddTown(state, "heft", "Heft", "united_cities", 32000f, 24000f, isCapital: true, pop: 240, garrison: 100, foodProd: 20, medProd: 20, harsh: true);
-        AddTown(state, "sho_battai", "Sho-Battai", "united_cities", 24000f, 34000f, isCapital: false, pop: 180, garrison: 75, foodProd: 18, medProd: 16, harsh: true);
+        AddTown(state, "heft", "Heft", "united_cities", 32000f, -24000f, isCapital: true, pop: 240, garrison: 100, foodProd: 46, medProd: 24, harsh: true);
+        AddTown(state, "sho_battai", "Sho-Battai", "united_cities", 24000f, -34000f, isCapital: false, pop: 180, garrison: 75, foodProd: 38, medProd: 20, harsh: true);
 
-        AddTown(state, "admag", "Admag", "shek_kingdom", -34000f, -12000f, isCapital: true, pop: 170, garrison: 85, foodProd: 16, medProd: 12);
-        AddTown(state, "squin", "Squin", "shek_kingdom", -24000f, -10000f, isCapital: false, pop: 140, garrison: 70, foodProd: 14, medProd: 10);
+        AddTown(state, "admag", "Admag", "shek_kingdom", -34000f, 12000f, isCapital: true, pop: 170, garrison: 85, foodProd: 36, medProd: 18);
+        AddTown(state, "squin", "Squin", "shek_kingdom", -24000f, 10000f, isCapital: false, pop: 140, garrison: 70, foodProd: 32, medProd: 16);
 
-        AddTown(state, "worlds_end", "World's End", "tech_hunters", -4000f, 34000f, isCapital: true, pop: 120, garrison: 65, foodProd: 24, medProd: 35, quality: 80, infra: 3);
-        AddTown(state, "flotsam_village", "Flotsam Village", "flotsam_ninjas", -16000f, 32000f, isCapital: true, pop: 80, garrison: 45, foodProd: 22, medProd: 14);
-        AddTown(state, "dust_king_tower", "Dust King's Tower", "dust_bandits", -12000f, -6000f, isCapital: true, pop: 60, garrison: 40, foodProd: 12, medProd: 6);
-        AddTown(state, "fishing_village", "Deadcat Fishing Village", "deadcat", -14000f, 44000f, isCapital: true, pop: 90, garrison: 45, foodProd: 45, medProd: 14);
+        AddTown(state, "worlds_end", "World's End", "tech_hunters", -4000f, -34000f, isCapital: true, pop: 120, garrison: 65, foodProd: 32, medProd: 35, quality: 80, infra: 3);
+        AddTown(state, "flotsam_village", "Flotsam Village", "flotsam_ninjas", -16000f, -32000f, isCapital: true, pop: 80, garrison: 45, foodProd: 26, medProd: 14);
+        AddTown(state, "dust_king_tower", "Dust King's Tower", "dust_bandits", -12000f, 6000f, isCapital: true, pop: 60, garrison: 40, foodProd: 20, medProd: 10);
+        AddTown(state, "fishing_village", "Deadcat Fishing Village", "deadcat", -14000f, -44000f, isCapital: true, pop: 90, garrison: 45, foodProd: 48, medProd: 16);
 
         return state;
     }

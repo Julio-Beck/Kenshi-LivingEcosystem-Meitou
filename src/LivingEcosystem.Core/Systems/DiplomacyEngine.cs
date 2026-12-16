@@ -6,6 +6,8 @@ namespace LivingEcosystem.Core.Systems;
 /// <summary>
 /// Section 5: Two-Way Vassalage, Overextension, Cultural Compatibility,
 /// False Submission (3-Phase Coup), Counter-Espionage, and Deep Unification.
+/// Fixes A1 (ClearVassalageState on all transitions), A3 (protect PlayerFaction in UnifyFactions,
+/// transfer sub-vassals, clear IsCapital), M4 (secession when Trust reaches 0), and M5 (strict bool parsing).
 /// </summary>
 public sealed class DiplomacyEngine
 {
@@ -29,10 +31,6 @@ public sealed class DiplomacyEngine
         }
     }
 
-    /// <summary>
-    /// Section 5.1.3: Cultural Compatibility score [-100..+100].
-    /// Fixes B2: Symmetric ideological friction between opposing cultural pairs.
-    /// </summary>
     public static int ComputeCulturalCompatibility(FactionState overlord, FactionState target, bool overlordHasSkeletonOrProstheticLeader = false)
     {
         if (target.HasTrait(FactionTraits.Fanatic) && overlordHasSkeletonOrProstheticLeader)
@@ -61,9 +59,6 @@ public sealed class DiplomacyEngine
         return Math.Clamp(score, -100, 100);
     }
 
-    /// <summary>
-    /// Checks whether making targetId a vassal of overlordId would form a vassalage cycle (fixes A5).
-    /// </summary>
     private static bool WouldCreateVassalCycle(StrategicWorldState state, string overlordId, string targetId)
     {
         string? cursor = overlordId;
@@ -77,10 +72,6 @@ public sealed class DiplomacyEngine
         return false;
     }
 
-    /// <summary>
-    /// Section 5.1 & 5.2: Request or enforce vassalage (works for both Player and AI overlords).
-    /// Fixes A5: Prevents duplicate vassalage, cycles, and orphaned references in previous overlords.
-    /// </summary>
     public static DiplomaticActionResult AttemptVassalage(
         StrategicWorldState state,
         string overlordId,
@@ -98,7 +89,6 @@ public sealed class DiplomacyEngine
             return DiplomaticActionResult.InvalidTarget;
         }
 
-        // Prevent re-vassalizing own vassal or creating cyclic hierarchy (fixes A5)
         if (string.Equals(target.OverlordFactionId, overlordId, StringComparison.Ordinal) ||
             WouldCreateVassalCycle(state, overlordId, targetId))
         {
@@ -135,12 +125,13 @@ public sealed class DiplomacyEngine
             return DiplomaticActionResult.RejectedInsufficientPower;
         }
 
-        // Clean up previous overlord reference if target is transferring allegiance (fixes A5)
+        // Clean up previous overlord & reset all stale vassal policies (fixes A1)
         if (!string.IsNullOrEmpty(target.OverlordFactionId) &&
             state.Factions.TryGetValue(target.OverlordFactionId, out var previousOverlord))
         {
             FactionState.RemoveSorted(previousOverlord.VassalFactionIds, targetId);
         }
+        target.ClearVassalageState();
 
         FactionState.RemoveSorted(overlord.ActiveWars, targetId);
         FactionState.RemoveSorted(target.ActiveWars, overlordId);
@@ -148,13 +139,9 @@ public sealed class DiplomacyEngine
         target.OverlordFactionId = overlordId;
         FactionState.AddSortedUnique(overlord.VassalFactionIds, targetId);
         target.TrustWithOverlord = pragmaticAccept ? 70.0 : Math.Clamp(50.0 + compat * 0.4, 15.0, 85.0);
-        target.TicksAtMaxTrust = 0;
 
         bool falseSubmission = !pragmaticAccept && compat < 10 && overlordPower >= targetPower * 1.35;
         target.IsFalseSubmission = falseSubmission;
-        target.ClandestineWeaponStock = 0.0;
-        target.ClandestinePrepProgress = 0.0;
-        target.PlotUncoveredByOverlord = false;
 
         if (falseSubmission)
         {
@@ -172,9 +159,6 @@ public sealed class DiplomacyEngine
         return DiplomaticActionResult.Accepted;
     }
 
-    /// <summary>
-    /// Section 5.1.6: Actively configure overlord control tools (hostages, garrison, tax relief) (fixes M4).
-    /// </summary>
     public static bool SetVassalPolicy(
         StrategicWorldState state,
         string vassalId,
@@ -189,27 +173,40 @@ public sealed class DiplomacyEngine
             return false;
         }
 
-        bool parsedBool = value.Equals("on", StringComparison.OrdinalIgnoreCase) ||
-                          value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
-                          value == "1";
-
         switch (policy.ToLowerInvariant())
         {
             case "hostages":
-                if (!int.TryParse(value, out int count)) return false;
-                vassal.PoliticalHostagesHeldByOverlord = Math.Max(0, count);
+                if (!int.TryParse(value, out int count) || count < 0)
+                {
+                    logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "SetVassalPolicy",
+                        $"Invalid hostages count '{value}'", "false");
+                    return false;
+                }
+                vassal.PoliticalHostagesHeldByOverlord = count;
                 logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "SetVassalPolicy",
                     $"Set political hostages for {vassal.Name}", $"Hostages={vassal.PoliticalHostagesHeldByOverlord}");
                 return true;
 
             case "garrison":
-                vassal.OverlordGarrisonPresent = parsedBool;
+                if (!EcosystemLogger.TryParseStrictBool(value, out bool garrisonOn))
+                {
+                    logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "SetVassalPolicy",
+                        $"Invalid boolean '{value}' for garrison (expected on|off|true|false|1|0)", "false");
+                    return false;
+                }
+                vassal.OverlordGarrisonPresent = garrisonOn;
                 logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "SetVassalPolicy",
                     $"Set overlord garrison presence in {vassal.Name}", $"Garrison={vassal.OverlordGarrisonPresent}");
                 return true;
 
             case "taxrelief":
-                vassal.TaxReliefActive = parsedBool;
+                if (!EcosystemLogger.TryParseStrictBool(value, out bool taxReliefOn))
+                {
+                    logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "SetVassalPolicy",
+                        $"Invalid boolean '{value}' for taxrelief (expected on|off|true|false|1|0)", "false");
+                    return false;
+                }
+                vassal.TaxReliefActive = taxReliefOn;
                 logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "SetVassalPolicy",
                     $"Set tax relief for {vassal.Name}", $"TaxRelief={vassal.TaxReliefActive}");
                 return true;
@@ -221,9 +218,6 @@ public sealed class DiplomacyEngine
         }
     }
 
-    /// <summary>
-    /// Section 5.1.6: Counter-espionage inspection of a vassal's warehouses and caravans.
-    /// </summary>
     public static bool InspectVassalForPlot(StrategicWorldState state, string overlordId, string vassalId, EcosystemLogger? logger = null)
     {
         if (!state.Factions.TryGetValue(vassalId, out var vassal))
@@ -260,8 +254,7 @@ public sealed class DiplomacyEngine
             if (vassal.IsEradicated || string.IsNullOrEmpty(vassal.OverlordFactionId)) continue;
             if (!state.Factions.TryGetValue(vassal.OverlordFactionId, out var overlord) || overlord.IsEradicated)
             {
-                vassal.OverlordFactionId = null;
-                vassal.IsFalseSubmission = false;
+                vassal.ClearVassalageState();
                 continue;
             }
 
@@ -278,11 +271,18 @@ public sealed class DiplomacyEngine
                 vassal.TrustWithOverlord = Math.Clamp(vassal.TrustWithOverlord + trustDelta, 0.0, 100.0);
             }
 
-            // Section 5.2.2 & 5.2.3: False Submission Clandestine Prep & Coordinated Coup
+            bool hostagesBlockCoup = vassal.PoliticalHostagesHeldByOverlord > 0;
+
+            // Fixes M4: If Trust drops to 0 under overlord overextension without hostages, vassal secedes/rebels
+            if (!vassal.IsFalseSubmission && vassal.TrustWithOverlord <= 0.0 && !hostagesBlockCoup)
+            {
+                ExecuteCoordinatedCoup(state, vassal, overlord, logger);
+                continue;
+            }
+
             if (vassal.IsFalseSubmission)
             {
                 double prepGain = vassal.OverlordGarrisonPresent ? 4.0 : 14.0;
-                // Fixes M4: Counter-espionage discovery slows clandestine preparation significantly
                 if (vassal.PlotUncoveredByOverlord)
                 {
                     prepGain *= 0.45;
@@ -291,7 +291,6 @@ public sealed class DiplomacyEngine
                 vassal.ClandestineWeaponStock = Math.Min(100.0, vassal.ClandestineWeaponStock + prepGain * 0.8);
                 vassal.ClandestinePrepProgress = Math.Min(100.0, vassal.ClandestinePrepProgress + prepGain);
 
-                bool hostagesBlockCoup = vassal.PoliticalHostagesHeldByOverlord > 0;
                 bool overlordVulnerable = overlord.ActiveWars.Count > 0 || overlord.Supplies < 100.0 || overlord.Overextension >= 45.0;
 
                 if (!hostagesBlockCoup && vassal.ClandestinePrepProgress >= 100.0 && overlordVulnerable)
@@ -301,8 +300,8 @@ public sealed class DiplomacyEngine
                 }
             }
 
-            // Section 5.3: Deep Integration & Faction Unification
-            if (!vassal.IsFalseSubmission && vassal.TrustWithOverlord >= 95.0)
+            // Section 5.3: Deep Integration & Faction Unification (never auto-eradicate PlayerFaction, fixes A3)
+            if (!vassal.IsFalseSubmission && !vassal.HasTrait(FactionTraits.PlayerFaction) && vassal.TrustWithOverlord >= 95.0)
             {
                 vassal.TicksAtMaxTrust++;
                 if (vassal.TicksAtMaxTrust >= TicksRequiredForUnification)
@@ -319,17 +318,17 @@ public sealed class DiplomacyEngine
 
     public static void ExecuteCoordinatedCoup(StrategicWorldState state, FactionState rebelVassal, FactionState overlord, EcosystemLogger? logger = null)
     {
-        rebelVassal.OverlordFactionId = null;
-        rebelVassal.IsFalseSubmission = false;
-        rebelVassal.PlotUncoveredByOverlord = false;
+        double weaponStock = rebelVassal.ClandestineWeaponStock;
         FactionState.RemoveSorted(overlord.VassalFactionIds, rebelVassal.FactionId);
+        // Fixes A1: Reset all vassalage policies (TaxReliefActive, Hostages, Garrison, etc.) on liberation/rebellion
+        rebelVassal.ClearVassalageState();
 
         FactionState.AddSortedUnique(rebelVassal.ActiveWars, overlord.FactionId);
         FactionState.AddSortedUnique(overlord.ActiveWars, rebelVassal.FactionId);
 
         foreach (var town in state.GetTownsOwnedBy(rebelVassal.FactionId))
         {
-            town.GarrisonQuality = Math.Min(95.0, town.GarrisonQuality + rebelVassal.ClandestineWeaponStock * 0.35);
+            town.GarrisonQuality = Math.Min(95.0, town.GarrisonQuality + weaponStock * 0.35);
             town.GarrisonStrength = Math.Min(town.GarrisonMax, town.GarrisonStrength + 15);
         }
 
@@ -344,9 +343,6 @@ public sealed class DiplomacyEngine
             }
         }
 
-        rebelVassal.ClandestineWeaponStock = 0.0;
-        rebelVassal.ClandestinePrepProgress = 0.0;
-
         string msg = $"TREASON! {rebelVassal.Name} triggered a Coordinated Coup (Assassins + Trojan Horse + Blitz) against {overlord.Name}!";
         state.EmitEvent(EcosystemEventKind.CoordinatedCoup, rebelVassal.FactionId, overlord.FactionId, msg);
         logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "ExecuteCoordinatedCoup", msg, $"OverlordCmdChain={overlord.CommandChainAlive}");
@@ -354,21 +350,47 @@ public sealed class DiplomacyEngine
 
     /// <summary>
     /// Section 5.3.2: Merges two aligned factions into a single unified political bloc.
-    /// Fixes A6: Cleans up all diplomatic references to the absorbed vassal.
+    /// Fixes A3: Protects PlayerFaction from absorption, transfers sub-vassals to overlord, and clears duplicate IsCapital.
     /// </summary>
-    public static void UnifyFactions(StrategicWorldState state, FactionState overlord, FactionState vassal, EcosystemLogger? logger = null)
+    public static bool UnifyFactions(StrategicWorldState state, FactionState overlord, FactionState vassal, EcosystemLogger? logger = null)
     {
+        if (vassal.HasTrait(FactionTraits.PlayerFaction) || overlord.IsEradicated || vassal.IsEradicated)
+        {
+            logger?.Warn(state.StrategicTick, LogSegment.Diplomacy, "UnifyFactions",
+                $"Refused unification of {vassal.FactionId} into {overlord.FactionId} (protected or invalid)", "false");
+            return false;
+        }
+
         overlord.Cats += vassal.Cats;
-        overlord.Supplies += vassal.Supplies;
+        overlord.Supplies = Math.Min(5000.0, overlord.Supplies + vassal.Supplies);
         overlord.Manpower += vassal.Manpower;
         overlord.TechLevel = Math.Max(overlord.TechLevel, vassal.TechLevel);
         overlord.GovernanceCap += Math.Max(1, vassal.GovernanceCap / 2);
 
+        bool overlordHasCapital = state.GetTownsOwnedBy(overlord.FactionId).Exists(t => t.IsCapital);
         foreach (var town in state.GetTownsOwnedBy(vassal.FactionId))
         {
             town.OwnerFactionId = overlord.FactionId;
             town.OriginalCultureFactionId = overlord.FactionId;
             town.Unrest = 0.0;
+            if (overlordHasCapital)
+            {
+                town.IsCapital = false;
+            }
+            else if (town.IsCapital)
+            {
+                overlordHasCapital = true;
+            }
+        }
+
+        // Transfer sub-vassals to overlord before cleanup (fixes A3)
+        foreach (var subVassalId in vassal.VassalFactionIds.ToArray())
+        {
+            if (state.Factions.TryGetValue(subVassalId, out var sub) && !sub.IsEradicated && subVassalId != overlord.FactionId)
+            {
+                sub.OverlordFactionId = overlord.FactionId;
+                FactionState.AddSortedUnique(overlord.VassalFactionIds, subVassalId);
+            }
         }
 
         vassal.IsEradicated = true;
@@ -380,5 +402,6 @@ public sealed class DiplomacyEngine
         string msg = $"UNIFICATION! {vassal.Name} formally merged with {overlord.Name}, forming a unified political bloc!";
         state.EmitEvent(EcosystemEventKind.FactionsUnified, overlord.FactionId, vassal.FactionId, msg);
         logger?.Info(state.StrategicTick, LogSegment.Diplomacy, "UnifyFactions", msg, $"NewGovCap={overlord.GovernanceCap}");
+        return true;
     }
 }

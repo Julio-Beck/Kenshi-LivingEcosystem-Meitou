@@ -5,6 +5,9 @@ namespace LivingEcosystem.Core.Systems;
 
 /// <summary>
 /// Section 2: Dynamic Economy, Supply/Demand Price Fluctuation, and Profit-Driven Caravans.
+/// Fixes A1 (no TaxRelief penalty on vassal's own taxes), A2 (stockpile cap, GarrisonQuality <= 100,
+/// steady manpower regen, calibrated food balance to prevent 100-tick famine spiral),
+/// and A4 (no phantom profit on razed destination, carrier faction war/sanction checks).
 /// </summary>
 public sealed class EconomyEngine
 {
@@ -24,20 +27,23 @@ public sealed class EconomyEngine
             if (town.IsRazed) continue;
 
             double infraMult = 1.0 + (town.InfrastructureLevel - 1) * 0.25;
-            double unrestPenalty = Math.Clamp(1.0 - (town.Unrest / 150.0), 0.35, 1.0);
+            // Calibrated unrest penalty (floor 0.60) prevents irreversible famine death spiral (fixes A2)
+            double unrestPenalty = Math.Clamp(1.0 - (town.Unrest / 250.0), 0.60, 1.0);
 
-            // Production per commodity
+            // Production per commodity with upper stockpile cap (fixes A2)
             for (int i = 0; i < TownState.CommodityCount; i++)
             {
                 var cat = (CommodityCategory)i;
                 double produced = town.GetProduction(cat) * infraMult * unrestPenalty;
-                town.AddStockpile(cat, produced);
+                double cap = Math.Max(300.0, town.GetDemand(cat) * 4.5);
+                double next = Math.Min(cap, town.GetStockpile(cat) + produced);
+                town.SetStockpile(cat, next);
             }
 
-            // Continuous consumption across ALL 5 categories (fixes M1)
+            // Continuous consumption across ALL 5 categories
             bool ownerAtWar = state.Factions.TryGetValue(town.OwnerFactionId, out var ownerCheck) && ownerCheck.ActiveWars.Count > 0;
-            double foodConsumed = (town.Population * 0.12) + (town.GarrisonStrength * 0.20);
-            double medConsumed = (town.Population * 0.04) + (town.GarrisonStrength * (town.IsUnderSiege ? 0.18 : 0.06));
+            double foodConsumed = (town.Population * 0.10) + (town.GarrisonStrength * 0.16);
+            double medConsumed = (town.Population * 0.03) + (town.GarrisonStrength * (town.IsUnderSiege ? 0.16 : 0.05));
             double matConsumed = town.InfrastructureLevel * 1.5 + (town.IsUnderSiege ? 4.0 : 0.0);
             double weaponsConsumed = (town.GarrisonStrength * 0.06) + (ownerAtWar ? 4.0 : 1.0) + (town.IsUnderSiege ? 5.0 : 0.0);
             double luxuryConsumed = Math.Max(1.0, town.Population * 0.04);
@@ -48,12 +54,11 @@ public sealed class EconomyEngine
             town.AddStockpile(CommodityCategory.WeaponsArmour, -weaponsConsumed);
             town.AddStockpile(CommodityCategory.LuxuryContraband, -luxuryConsumed);
 
-            // Feed owner faction war pools & garrison quality from local stockpiles
             if (state.Factions.TryGetValue(town.OwnerFactionId, out var owner) && !owner.IsEradicated)
             {
                 if (town.HasShortage(CommodityCategory.Food) || town.HasShortage(CommodityCategory.Medical))
                 {
-                    town.GarrisonQuality = Math.Max(15.0, town.GarrisonQuality - 1.5);
+                    town.GarrisonQuality = Math.Clamp(town.GarrisonQuality - 1.5, 10.0, 100.0);
                     town.Unrest = Math.Min(100.0, town.Unrest + 1.2);
                     logger?.Debug(state.StrategicTick, LogSegment.Economy, "TownShortage",
                         $"{town.Name} shortage (Food={town.GetStockpile(CommodityCategory.Food):F1}, Med={town.GetStockpile(CommodityCategory.Medical):F1})",
@@ -61,17 +66,26 @@ public sealed class EconomyEngine
                 }
                 else
                 {
-                    double targetQuality = 45.0 + (town.InfrastructureLevel * 8.0) + (owner.TechLevel * 5.0);
+                    // Clamp targetQuality to [10..100]; PlayingTall gets higher baseline ceiling so it doesn't fight StrategicAiEngine (fixes A2 & M4)
+                    double baseTarget = 45.0 + (town.InfrastructureLevel * 8.0) + (owner.TechLevel * 5.0) + (owner.HasTrait(FactionTraits.PlayingTall) ? 10.0 : 0.0);
+                    double targetQuality = Math.Clamp(baseTarget, 10.0, 100.0);
                     if ((owner.ActiveCrisisMeasures & CrisisMeasures.WarEconomyRationing) != 0)
                     {
-                        targetQuality = Math.Min(targetQuality, 28.0); // Rusted/Shoddy rationing (4.1.5)
+                        targetQuality = Math.Min(targetQuality, 28.0);
                     }
-                    town.GarrisonQuality += Math.Clamp(targetQuality - town.GarrisonQuality, -2.0, 2.0);
+                    town.GarrisonQuality = Math.Clamp(town.GarrisonQuality + Math.Clamp(targetQuality - town.GarrisonQuality, -2.0, 2.0), 10.0, 100.0);
+
+                    // Steady non-crisis manpower regeneration from well-supplied same-culture towns (fixes A2)
+                    bool sameCulture = string.Equals(town.OwnerFactionId, town.OriginalCultureFactionId, StringComparison.Ordinal);
+                    if (!town.IsUnderSiege && sameCulture && owner.Manpower < 600)
+                    {
+                        int recruits = Math.Max(1, town.Population / 60);
+                        owner.Manpower = Math.Min(600, owner.Manpower + recruits);
+                    }
 
                     if (!town.IsUnderSiege && town.GarrisonStrength < town.GarrisonMax && owner.Manpower > 2)
                     {
                         int reinforce = Math.Min(2, town.GarrisonMax - town.GarrisonStrength);
-                        bool sameCulture = string.Equals(town.OwnerFactionId, town.OriginalCultureFactionId, StringComparison.Ordinal);
                         if (sameCulture || owner.Manpower >= 10)
                         {
                             town.GarrisonStrength += reinforce;
@@ -80,7 +94,8 @@ public sealed class EconomyEngine
                     }
 
                     owner.Supplies = Math.Min(5000.0, owner.Supplies + 6.0);
-                    long taxIncome = (long)(town.Population * 4 * (owner.TaxReliefActive ? 0.5 : 1.0));
+                    // Fixes A1: TaxReliefActive only exempts tribute to overlord, never cuts the town's own tax revenue
+                    long taxIncome = (long)(town.Population * 4);
                     owner.Cats += taxIncome;
                 }
             }
@@ -98,11 +113,9 @@ public sealed class EconomyEngine
                 continue;
             }
 
-            // Distance-based travel speed (Kenshi world coords ~10k-60k)
             double step = Math.Clamp(12000.0 / Math.Max(4000.0, caravan.Distance), 0.10, 0.50);
             caravan.Progress += step;
 
-            // Off-screen banditry/sabotage interception check (Section 2.2.2 & 6.2.1)
             double risk = 0.02 + (caravan.Distance / 60000.0) * 0.08 + state.RegionalBanditryBonus * 0.01;
             if (state.Towns.TryGetValue(caravan.DestinationTownId, out var destTown) && destTown.IsUnderSiege)
             {
@@ -128,13 +141,25 @@ public sealed class EconomyEngine
     private static void CompleteCaravan(StrategicWorldState state, CaravanOrder caravan, EcosystemLogger? logger)
     {
         caravan.IsCompleted = true;
-        if (state.Towns.TryGetValue(caravan.DestinationTownId, out var dest) && !dest.IsRazed)
+
+        // Fixes A4: If destination was razed in transit, abort delivery with no phantom profit
+        if (!state.Towns.TryGetValue(caravan.DestinationTownId, out var dest) || dest.IsRazed)
         {
-            dest.AddStockpile(caravan.Commodity, caravan.Quantity);
-            if (caravan.Commodity == CommodityCategory.Food || caravan.Commodity == CommodityCategory.Medical)
+            string cancelMsg = $"Caravan #{caravan.OrderId} ({caravan.Commodity}) found {caravan.DestinationTownId} razed; cargo returned with no profit.";
+            if (state.Towns.TryGetValue(caravan.OriginTownId, out var origin) && !origin.IsRazed)
             {
-                dest.GarrisonQuality = Math.Min(100.0, dest.GarrisonQuality + 1.0);
+                double cap = Math.Max(300.0, origin.GetDemand(caravan.Commodity) * 4.5);
+                origin.SetStockpile(caravan.Commodity, Math.Min(cap, origin.GetStockpile(caravan.Commodity) + caravan.Quantity * 0.5));
             }
+            logger?.Warn(state.StrategicTick, LogSegment.Economy, "CompleteCaravan", cancelMsg, "Profit=0 (DestinationRazed)");
+            return;
+        }
+
+        double destCap = Math.Max(300.0, dest.GetDemand(caravan.Commodity) * 4.5);
+        dest.SetStockpile(caravan.Commodity, Math.Min(destCap, dest.GetStockpile(caravan.Commodity) + caravan.Quantity));
+        if (caravan.Commodity == CommodityCategory.Food || caravan.Commodity == CommodityCategory.Medical)
+        {
+            dest.GarrisonQuality = Math.Min(100.0, dest.GarrisonQuality + 1.0);
         }
 
         long profitPaid = (long)Math.Max(100, caravan.ExpectedProfit);
@@ -148,10 +173,6 @@ public sealed class EconomyEngine
         logger?.Info(state.StrategicTick, LogSegment.Economy, "CompleteCaravan", msg, $"Profit=+{profitPaid} Cats");
     }
 
-    /// <summary>
-    /// Section 2.2.2: Physical or off-screen interception destroys the cargo:
-    /// destination remains in shortage, guard morale & quality drop.
-    /// </summary>
     public static bool InterceptCaravan(
         StrategicWorldState state,
         long orderId,
@@ -195,6 +216,13 @@ public sealed class EconomyEngine
         return true;
     }
 
+    private static bool AreTradeHostile(FactionState a, FactionState b)
+    {
+        return a.IsAtWarWith(b.FactionId) ||
+               a.HasSanctionAgainst(b.FactionId) ||
+               b.HasSanctionAgainst(a.FactionId);
+    }
+
     private static void GenerateProfitDrivenCaravans(StrategicWorldState state, EcosystemLogger? logger)
     {
         if (state.ActiveCaravans.Count >= MaxActiveCaravans) return;
@@ -219,21 +247,30 @@ public sealed class EconomyEngine
                 TownState? bestOrigin = null;
                 double bestOriginPrice = 1.0;
                 double bestScore = 0.0;
+                string bestCarrierId = string.Empty;
                 double destPrice = dest.GetPriceMultiplier(cat);
+
+                state.Factions.TryGetValue(dest.OwnerFactionId, out var destFac);
 
                 foreach (var origin in state.Towns.Values)
                 {
                     if (origin.IsRazed || origin.TownId == dest.TownId) continue;
                     if (!origin.HasSurplus(cat)) continue;
 
-                    // Respect active wars and bilateral trade sanctions (fixes M1)
-                    if (state.Factions.TryGetValue(origin.OwnerFactionId, out var originFac) &&
-                        state.Factions.TryGetValue(dest.OwnerFactionId, out var destFac))
+                    state.Factions.TryGetValue(origin.OwnerFactionId, out var originFac);
+                    if (originFac is not null && destFac is not null && AreTradeHostile(originFac, destFac))
+                        continue;
+
+                    // Fixes A4: Check carrier faction (traders_guild or origin owner) against war/sanctions with both endpoints
+                    string carrierId = origin.OwnerFactionId;
+                    if (tradersGuildAlive && tg is not null)
                     {
-                        if (originFac.IsAtWarWith(destFac.FactionId) ||
-                            originFac.HasSanctionAgainst(destFac.FactionId) ||
-                            destFac.HasSanctionAgainst(originFac.FactionId))
-                            continue;
+                        bool tgBlocked = (originFac is not null && AreTradeHostile(tg, originFac)) ||
+                                         (destFac is not null && AreTradeHostile(tg, destFac));
+                        if (!tgBlocked)
+                        {
+                            carrierId = "traders_guild";
+                        }
                     }
 
                     double originPrice = origin.GetPriceMultiplier(cat);
@@ -247,6 +284,7 @@ public sealed class EconomyEngine
                         bestScore = score;
                         bestOrigin = origin;
                         bestOriginPrice = originPrice;
+                        bestCarrierId = carrierId;
                     }
                 }
 
@@ -255,7 +293,6 @@ public sealed class EconomyEngine
                     double qty = Math.Min(bestOrigin.GetStockpile(cat) * 0.25, dest.GetDemand(cat) * 0.65);
                     if (qty < 5.0) continue;
 
-                    // Compute expected profit BEFORE debiting origin stockpile (fixes M1)
                     double dist = Math.Max(50.0, StrategicWorldState.DistanceBetween(bestOrigin, dest));
                     double profit = Math.Max(100.0, qty * 60.0 * (destPrice - bestOriginPrice));
                     bestOrigin.AddStockpile(cat, -qty);
@@ -264,8 +301,7 @@ public sealed class EconomyEngine
                     var order = new CaravanOrder
                     {
                         OrderId = id,
-                        // Only use traders_guild if not eradicated (fixes A7)
-                        FactionId = tradersGuildAlive ? "traders_guild" : bestOrigin.OwnerFactionId,
+                        FactionId = bestCarrierId,
                         OriginTownId = bestOrigin.TownId,
                         DestinationTownId = dest.TownId,
                         Commodity = cat,
@@ -275,7 +311,7 @@ public sealed class EconomyEngine
                         LinkedPlatoonTag = $"le_caravan_{id}"
                     };
                     state.ActiveCaravans.Add(order);
-                    string msg = $"Caravan #{id} dispatched {order.Quantity:F0} {cat} from {bestOrigin.Name} -> {dest.Name} (spread {destPrice:F2}x vs {bestOriginPrice:F2}x)";
+                    string msg = $"Caravan #{id} dispatched {order.Quantity:F0} {cat} from {bestOrigin.Name} -> {dest.Name} (carrier={bestCarrierId}, spread {destPrice:F2}x vs {bestOriginPrice:F2}x)";
                     state.EmitEvent(EcosystemEventKind.CaravanDispatched, bestOrigin.TownId, dest.TownId, msg);
                     logger?.Info(state.StrategicTick, LogSegment.Economy, "DispatchCaravan", msg, $"OrderId={id}, ExpectedProfit={order.ExpectedProfit:F0}");
                     break;

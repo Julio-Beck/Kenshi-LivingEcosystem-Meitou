@@ -47,8 +47,7 @@ public sealed class StrategicWorldState
             removed.ActiveAlliances.Clear();
             removed.TradeSanctionsAgainst.Clear();
             removed.VassalFactionIds.Clear();
-            removed.OverlordFactionId = null;
-            removed.IsFalseSubmission = false;
+            removed.ClearVassalageState();
         }
 
         foreach (var other in Factions.Values)
@@ -62,8 +61,7 @@ public sealed class StrategicWorldState
 
             if (string.Equals(other.OverlordFactionId, factionId, StringComparison.Ordinal))
             {
-                other.OverlordFactionId = null;
-                other.IsFalseSubmission = false;
+                other.ClearVassalageState();
             }
         }
     }

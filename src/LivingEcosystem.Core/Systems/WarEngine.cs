@@ -6,6 +6,8 @@ namespace LivingEcosystem.Core.Systems;
 /// <summary>
 /// Section 3 & 6.2: Off-Screen War Simulation, Pool Consumption, Conquest/Razing,
 /// Complete Faction Eradication, Diaspora, Governance Cap, and Containment Coalitions.
+/// Fixes A3 (clear IsCapital on annexation, break vassalage on coalition war, exclude landless from coalitions)
+/// and M4 (require Cats >= 500 for campaigns, debit parent faction on splinter, prevent _splinter_splinter recursion).
 /// </summary>
 public sealed class WarEngine
 {
@@ -27,16 +29,12 @@ public sealed class WarEngine
         }
     }
 
-    /// <summary>
-    /// Fixes A4: Landless factions lose deserting manpower & command cohesion every tick
-    /// instead of remaining stuck forever in a zombie state.
-    /// </summary>
     private static void DecayLandlessFactions(StrategicWorldState state, EcosystemLogger? logger)
     {
         foreach (var faction in state.Factions.Values)
         {
             if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) continue;
-            if (faction.FactionId == "traders_guild") continue; // Nomadic trade guild has no fixed capital
+            if (faction.FactionId == "traders_guild") continue;
 
             if (state.GetTownsOwnedBy(faction.FactionId).Count == 0)
             {
@@ -93,15 +91,14 @@ public sealed class WarEngine
         foreach (var attacker in state.Factions.Values)
         {
             if (attacker.IsEradicated || attacker.ActiveWars.Count == 0) continue;
-            // Fixes M2: Player conducts their own campaigns rather than silent automatic off-screen pool drain
             if (attacker.HasTrait(FactionTraits.PlayerFaction)) continue;
             if (attacker.HasTrait(FactionTraits.PlayingTall)) continue;
-            if (attacker.Supplies < 35.0 || attacker.Manpower < 15) continue;
+            // Fixes M4: Bankrupt factions cannot launch offensive campaigns for free
+            if (attacker.Supplies < 35.0 || attacker.Manpower < 15 || attacker.Cats < 500) continue;
 
             var attackerTowns = state.GetTownsOwnedBy(attacker.FactionId);
             if (attackerTowns.Count == 0) continue;
 
-            // Fixes M2: Evaluate all (ownTown, enemyTown) pairs to pick the truly closest front
             TownState? targetTown = null;
             double bestDistance = double.MaxValue;
 
@@ -190,12 +187,14 @@ public sealed class WarEngine
         ConquestOutcome outcome,
         EcosystemLogger? logger = null)
     {
+        bool wasLoserCapital = town.IsCapital;
         town.IsUnderSiege = false;
         winner.GlobalThreatIndex = Math.Min(100.0, winner.GlobalThreatIndex + 18.0);
 
         if (outcome == ConquestOutcome.Razed)
         {
             town.IsRazed = true;
+            town.IsCapital = false;
             town.OwnerFactionId = "ruins";
             town.Population = 0;
             town.GarrisonStrength = 0;
@@ -206,12 +205,14 @@ public sealed class WarEngine
         }
         else
         {
-            // Fixes M2: Garrisoning an annexed town draws from winner's real Manpower pool
             int desiredGarrison = Math.Min(town.GarrisonMax, Math.Max(12, winner.Manpower / 5));
             int deployed = Math.Min(desiredGarrison, Math.Max(5, winner.Manpower));
             winner.Manpower = Math.Max(0, winner.Manpower - deployed);
 
+            // Fixes A3: Only set IsCapital if winner currently has no capital at all
+            bool winnerAlreadyHasCapital = state.GetTownsOwnedBy(winner.FactionId).Exists(t => t.IsCapital);
             town.OwnerFactionId = winner.FactionId;
+            town.IsCapital = !winnerAlreadyHasCapital;
             town.GarrisonStrength = deployed;
             town.GarrisonQuality = Math.Clamp(40.0 + winner.TechLevel * 10.0, 25.0, 90.0);
             town.Unrest = string.Equals(winner.FactionId, town.OriginalCultureFactionId, StringComparison.Ordinal) ? 10.0 : 65.0;
@@ -220,10 +221,15 @@ public sealed class WarEngine
             logger?.Info(state.StrategicTick, LogSegment.War, "ConquerTown", msg, $"Outcome=Annexed, DeployedGarrison={deployed}, Unrest={town.Unrest:F0}");
         }
 
-        // Fixes A4: Losing capital damages command chain; losing the very last town collapses remaining command
-        if (town.IsCapital)
+        if (wasLoserCapital)
         {
             loser.CommandChainAlive = Math.Max(0, loser.CommandChainAlive - 2);
+            // Relocate loser's capital to a remaining intact town if any exists
+            var loserTowns = state.GetTownsOwnedBy(loser.FactionId);
+            if (loserTowns.Count > 0 && !loserTowns.Exists(t => t.IsCapital))
+            {
+                loserTowns[0].IsCapital = true;
+            }
         }
         if (state.GetTownsOwnedBy(loser.FactionId).Count == 0)
         {
@@ -233,9 +239,6 @@ public sealed class WarEngine
         CheckFactionEradication(state, loser, logger);
     }
 
-    /// <summary>
-    /// Section 3.2.3 & 3.2.4: Complete faction eradication & diaspora remnants.
-    /// </summary>
     public static bool CheckFactionEradication(StrategicWorldState state, FactionState faction, EcosystemLogger? logger = null)
     {
         if (faction.IsEradicated || faction.HasTrait(FactionTraits.PlayerFaction)) return false;
@@ -247,10 +250,8 @@ public sealed class WarEngine
             faction.Supplies = 0;
             faction.Manpower = 0;
 
-            // Fixes A6: Clean up all wars, alliances, sanctions, and vassal/overlord links
             state.CleanupFactionReferences(faction.FactionId);
 
-            // Section 3.2.4: Diaspora increases road banditry & sends refugees to Playing Tall towns
             state.RegionalBanditryBonus = Math.Min(30.0, state.RegionalBanditryBonus + 6.0);
             foreach (var neutralTown in state.Towns.Values)
             {
@@ -273,7 +274,7 @@ public sealed class WarEngine
 
     /// <summary>
     /// Section 6.2.3: Governance Cap breaks apart minor/bandit factions that over-expand.
-    /// Fixes A3: Creates a real, playable/simulatable FactionState for the splinter warlord.
+    /// Fixes M4: Debits split resources from parent faction and avoids recursive _splinter_splinter naming.
     /// </summary>
     private static void CheckGovernanceCaps(StrategicWorldState state, EcosystemLogger? logger)
     {
@@ -291,8 +292,24 @@ public sealed class WarEngine
             var towns = state.GetTownsOwnedBy(faction.FactionId);
             if (towns.Count <= faction.GovernanceCap) continue;
 
-            var splinterTown = towns[^1];
-            string splinterId = $"{faction.FactionId}_splinter";
+            // Pick a non-capital town if possible
+            var splinterTown = towns.FindLast(t => !t.IsCapital) ?? towns[^1];
+            string baseId = faction.FactionId.EndsWith("_splinter", StringComparison.Ordinal)
+                ? faction.FactionId[..^"_splinter".Length]
+                : faction.FactionId;
+            string splinterId = $"{baseId}_splinter";
+            if (string.Equals(splinterId, faction.FactionId, StringComparison.Ordinal))
+            {
+                splinterId = $"{baseId}_rogues";
+            }
+
+            long splitCats = Math.Min(faction.Cats, Math.Max(2_000, faction.Cats / 4));
+            double splitSup = Math.Min(faction.Supplies, Math.Max(40.0, faction.Supplies / 4));
+            int splitMp = Math.Min(faction.Manpower, Math.Max(15, faction.Manpower / 4));
+
+            faction.Cats = Math.Max(0, faction.Cats - splitCats);
+            faction.Supplies = Math.Max(0.0, faction.Supplies - splitSup);
+            faction.Manpower = Math.Max(0, faction.Manpower - splitMp);
 
             if (!state.Factions.TryGetValue(splinterId, out var splinter) || splinter.IsEradicated)
             {
@@ -301,18 +318,27 @@ public sealed class WarEngine
                     FactionId = splinterId,
                     Name = $"{faction.Name} Renegades",
                     Traits = FactionTraits.MinorBandit | FactionTraits.Criminal,
-                    Cats = Math.Max(5_000, faction.Cats / 4),
-                    Supplies = Math.Max(80.0, faction.Supplies / 4),
-                    Manpower = Math.Max(30, faction.Manpower / 4),
+                    Cats = splitCats,
+                    Supplies = splitSup,
+                    Manpower = splitMp,
                     TechLevel = faction.TechLevel,
                     GovernanceCap = Math.Max(1, faction.GovernanceCap),
                     CommandChainAlive = 2
                 };
                 state.Factions[splinterId] = splinter;
             }
+            else
+            {
+                splinter.Cats += splitCats;
+                splinter.Supplies = Math.Min(5000.0, splinter.Supplies + splitSup);
+                splinter.Manpower += splitMp;
+            }
 
+            bool splinterHasCap = state.GetTownsOwnedBy(splinterId).Exists(t => t.IsCapital);
             splinterTown.OwnerFactionId = splinterId;
+            splinterTown.IsCapital = !splinterHasCap;
             splinterTown.Unrest = 30.0;
+
             FactionState.AddSortedUnique(splinter.ActiveWars, faction.FactionId);
             FactionState.AddSortedUnique(faction.ActiveWars, splinterId);
 
@@ -324,7 +350,7 @@ public sealed class WarEngine
 
     /// <summary>
     /// Section 6.2.4: Containment Coalitions (Balance of Power) when Global Threat Index spikes.
-    /// Fixes B3: Excludes MinorBandit from formal empire alliances and clears prior alliances with aggressor.
+    /// Fixes A3: Excludes landless factions (e.g. traders_guild) and never drags an overlord/vassal pair without breaking vassalage.
     /// </summary>
     private static void CheckBalanceOfPowerCoalitions(StrategicWorldState state, EcosystemLogger? logger)
     {
@@ -342,10 +368,11 @@ public sealed class WarEngine
             foreach (var other in state.Factions.Values)
             {
                 if (other.IsEradicated || other.FactionId == aggressor.FactionId) continue;
-                if (other.OverlordFactionId == aggressor.FactionId) continue;
+                if (other.OverlordFactionId == aggressor.FactionId || aggressor.OverlordFactionId == other.FactionId) continue;
                 if (other.HasTrait(FactionTraits.PlayingTall) ||
                     other.HasTrait(FactionTraits.PlayerFaction) ||
                     other.HasTrait(FactionTraits.MinorBandit)) continue;
+                if (state.GetTownsOwnedBy(other.FactionId).Count == 0) continue; // Exclude nomadic/landless guilds (fixes A3)
 
                 if (!other.IsAtWarWith(aggressor.FactionId))
                 {

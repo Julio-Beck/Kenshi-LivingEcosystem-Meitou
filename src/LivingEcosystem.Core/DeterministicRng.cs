@@ -78,7 +78,7 @@ public sealed class FnvStateHasher : IEcosystemHasher
     public void Add(int value) => Mix((ulong)(uint)value);
     public void Add(long value) => Mix((ulong)value);
     public void Add(ulong value) => Mix(value);
-    public void Add(double value) => Mix((ulong)BitConverter.DoubleToInt64Bits(value));
+    public void Add(double value) => Mix((ulong)BitConverter.DoubleToInt64Bits(value == 0.0 ? 0.0 : value));
     public void Add(bool value) => Mix(value ? 1UL : 0UL);
     public void Add(string value) => Mix(DeterministicRng.HashString(value ?? string.Empty));
 }
