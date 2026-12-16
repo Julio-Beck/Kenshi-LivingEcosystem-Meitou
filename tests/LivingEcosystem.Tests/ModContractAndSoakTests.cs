@@ -97,6 +97,38 @@ public sealed class ModContractAndSoakTests
     }
 
     [Fact]
+    public void FcsModHeaderContract_LivingEcosystemMod_HasValidType16BinaryHeader()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string modPath = Path.Combine(repoRoot, "mod", "LivingEcosystem", "LivingEcosystem.mod");
+        Assert.True(File.Exists(modPath), $"Missing .mod file at {modPath}");
+
+        using var fs = File.OpenRead(modPath);
+        Assert.True(fs.Length >= 32, "LivingEcosystem.mod must not be empty; MeitouClient rejects files shorter than 4 bytes.");
+
+        using var br = new BinaryReader(fs, System.Text.Encoding.UTF8, leaveOpen: true);
+        int fileType = br.ReadInt32();
+        Assert.Equal(16, fileType); // FCS Type 16 (canonical mod format)
+        int version = br.ReadInt32();
+        Assert.Equal(1, version);
+
+        // 4 length-prefixed strings: author, description, dependencies, references
+        for (int i = 0; i < 4; i++)
+        {
+            int len = br.ReadInt32();
+            Assert.True(len >= 0 && len <= 4096);
+            byte[] bytes = br.ReadBytes(len);
+            Assert.Equal(len, bytes.Length);
+        }
+
+        int nextId = br.ReadInt32();
+        int recordCount = br.ReadInt32();
+        Assert.Equal(0, nextId);
+        Assert.Equal(0, recordCount);
+        Assert.Equal(fs.Length, fs.Position); // Exact EOF
+    }
+
+    [Fact]
     public void ManifestContract_EntryTypeImplementsIModWithPublicParameterlessCtor()
     {
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
