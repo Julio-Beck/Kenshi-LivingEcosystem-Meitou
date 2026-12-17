@@ -34,7 +34,7 @@ Antes de atacar, a facção avalia a defesa estimada da cidade alvo contra a qua
   - `Slaver` / `Mercantile` (United Cities): `1.10`.
   - `MinorBandit` / `Criminal`: `0.90`.
   - Bônus de tecnologia: `+0.05 × TechLevel`.
-- **Tamanho necessário:** `Clamp(ceil(targetDefense / unitQuality × 1.10), 10, 32)` soldados (teto de 32 por expedição para manter GPU/FPS estáveis).
+- **Tamanho necessário:** `Clamp(ceil(targetDefense / unitQuality × 1.15), 15, 80)` soldados (exércitos reais sem teto artificial de FPS, capazes de vencer guarnições pesadas de capitais como Squin, Stack e Blister Hill).
 
 ### 2.3. Tropas 100% Finitas, Reservas Obrigatórias e Reforço do Interior
 - **Sem spawn infinito:** cada soldado enviado é **debitado fisicamente** de `Faction.Manpower` e do excedente de `Town.GarrisonStrength` das cidades doadoras, além de `Supplies` (`1.2` por soldado) e `Cats` (`25` por soldado).
@@ -46,7 +46,7 @@ Antes de atacar, a facção avalia a defesa estimada da cidade alvo contra a qua
 ### 2.4. Critério de Vitória e Conquista na Cidade
 - **Quando a cidade está carregada em 3D (jogador presente):**
   - Guardas conscientes de pé dentro do raio da cidade (`280` unidades) seguram a cidade.
-  - **Guardas desmaiados:** continuam contando como defensores por até **100 segundos de jogo** (`UnconsciousDisregardSeconds = 100.0`). Passando de 100s desmaiados, passam a ser **desconsiderados** (se acordarem antes, voltam a contar).
+  - **Guardas desmaiados / em coma / fingindo de morto (`Unconscious || Coma || PlayingDead`):** continuam contando como defensores por até **100 segundos de jogo** (`UnconsciousDisregardSeconds = 100.0`). Passando de 100s, passam a ser **desconsiderados** (se acordarem antes, voltam a contar).
   - **Guardas fugindo (`Fleeing`):** deixam de contar imediatamente como defensores da cidade.
   - A cidade **só cai** se houver atacantes vivos (`aliveAttackers > 0`) e **0 defensores ativos** (`activeDefenders == 0`) por 3 checagens consecutivas nos portões.
 - **Quando o exército chega *off-screen* (jogador longe):**
@@ -60,19 +60,18 @@ Antes de atacar, a facção avalia a defesa estimada da cidade alvo contra a qua
    - Inspeciona `SquadTemplate.From(rec)` diretamente do `GameDatabase`.
    - **Proibido** usar `SpecialSquads` (NPCs únicos já reivindicados que somem ao carregar em 3D), templates `IsUnique`, `IsTrader`, `HasShop`, ou batedores solitários (`expectedMembers <= 1`).
    - Prioriza sempre patrulhas repetíveis com `RoamingMilitary == true` e maior número de guerreiros.
-   - Divide expedições maiores em até **2 pelotões de até 16 soldados** marchando juntos.
-2. **Navegação sem Loop e Acompanhamento no Mapa:**
+   - Divide expedições maiores em até **10 pelotões de até 16 soldados** marchando juntos (assim templates pequenos como patrulhas Shek de 5 guerreiros somam 40+ guerreiros reais) com teto global de **30 pelotões ativos**.
+2. **Navegação sem Loop, Limpeza de Fantasmas e Acompanhamento no Mapa:**
    - Alinha `Squad.HomeCentre`, `Squad.PatrolPoint` e `Platoon.GoingHome = false` com o alvo para evitar que a IA nativa puxe o esquadrão de volta para casa.
    - Segue os waypoints reais da rede de estradas (`Platoon.Route` / `RouteStep`) com passos locais de `550` unidades para o navmesh 3D nunca falhar.
+   - Pelotões carregados com `0` soldados vivos (ex.: falha de spawn em penhasco) são limpos/despawnados imediatamente para não deixar bandeiras fantasmas no mapa.
    - A bandeirinha no Mapa-Múndi rastreia a posição 3D ao vivo do **líder (ou primeiro membro vivo)** em `world.Characters.Next`, nunca a posição estática `Squad.Position`.
-3. **Prioridade Pós-Batalha (nunca travar na estrada):**
-   1. Combater inimigos conscientes próximos (`UnprovokedFocusedMeleeAttack`).
-   2. Curar aliados desmaiados/feridos (`FirstAidOrder`) e carregar aliados inconscientes (`Pickup`) para continuar a marcha.
-   3. **Lidar com inimigos desmaiados ou fugindo (máx. 2 guardas destacados, apenas se houver `>= 6` soldados saudáveis):**
-      - Facções **escravagistas** (`United Cities`) → algemar/escravizar e levar embora (`CaptureNewSlaves`).
-      - Facções **fanáticas** (`Holy Nation`) → prender em gaiolas (`FindCageAndPutIn`) ou capturar hereges (`CaptureNewSlaves`).
-      - Demais facções (`Shek`, `Flotsam`, `Bandidos`) → **executar** inimigos caídos no local (`UnprovokedFocusedMeleeAttack`).
-   4. O grosso do exército **sempre retoma a marcha** rumo à cidade alvo (`MoveCusOrdered`).
+3. **Prioridade Pós-Batalha (nunca travar em inimigos fingindo de morto ou em coma):**
+   1. Combater **apenas** inimigos conscientes de pé (`!Unconscious && !Coma && !PlayingDead`).
+   2. **Execução real (*Coup de Grâce*):** assim que não restam inimigos de pé, exércitos não-escravagistas executam imediatamente inimigos caídos, em coma ou fingindo de morto em um raio de `75` unidades (`Medical.Kill`), eliminando o travamento pós-batalha.
+   3. Curar aliados desmaiados/feridos (`FirstAidOrder`) e carregar aliados inconscientes (`Pickup`) para continuar a marcha.
+   4. Facções **escravagistas** (`United Cities`): destacam no máximo **2 guardas** para algemar/escravizar caídos (`CaptureNewSlaves`).
+   5. O grosso do exército **retoma imediatamente a marcha** rumo à cidade alvo (`MoveCusOrdered`).
 
 ---
 

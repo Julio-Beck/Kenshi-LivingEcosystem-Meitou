@@ -22,11 +22,12 @@ namespace LivingEcosystem.Bridge;
 public sealed class PhysicalCampaignBridge
 {
     public const string ModId = "living_ecosystem";
-    public const int MaxActiveWarPlatoons = 6;
+    public const int MaxActiveWarPlatoons = 30;
     private const int MaxSoldiersPerPlatoon = 16;
-    private const int MaxPlatoonsPerExpedition = 2;
+    private const int MaxPlatoonsPerExpedition = 10;
     private const float ArrivalRadiusSq = 180f * 180f;
     private const float EngageEnemyRadiusSq = 240f * 240f;
+    private const float ExecuteEnemyRadiusSq = 75f * 75f;
     private const float LocalWaypointStep = 550f;
     private const double UnconsciousDisregardSeconds = 100.0;
 
@@ -40,6 +41,7 @@ public sealed class PhysicalCampaignBridge
     // Live tracked war platoons & per-defender unconscious timers (runtime only, never hashed)
     private readonly List<TrackedArmy> _trackedArmies = new(MaxActiveWarPlatoons);
     private readonly Dictionary<CharacterId, double> _unconsciousSinceSeconds = new();
+    private readonly List<Meitou.Simulation.Bodies.MedicalEvent> _scratchMedicalEvents = new(8);
     private long _lastProcessedEventSeq;
     private bool _indexed;
 
@@ -261,12 +263,13 @@ public sealed class PhysicalCampaignBridge
 
             if (platoon.State == PlatoonState.Loaded)
             {
-                // Loaded in 3D: actively steer into combat, regroup/heal/carry allies after road battles, and check real 3D defenders!
+                // Loaded in 3D: actively steer into combat, regroup/heal/carry allies, execute downed/playing-dead enemies, and resume march!
                 var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits, nearCity);
 
                 if (aliveAttackers == 0)
                 {
-                    // Attacking squad was wiped out by defenders in 3D -> assault fails!
+                    // Attacking squad was wiped out or failed to instantiate on cliff -> remove & despawn ghost platoon immediately!
+                    pop.DespawnPlatoon(world, platoon.Id);
                     _trackedArmies.RemoveAt(i);
                     changed = true;
                     continue;
@@ -462,10 +465,12 @@ public sealed class PhysicalCampaignBridge
         double simSeconds = world.Tick * (double)world.TickSeconds;
         CharacterId nearestCombatEnemy = default;
         float bestCombatDistSq = EngageEnemyRadiusSq;
-        CharacterId nearestFleeingAtCity = default;
+        CharacterId nearestDownedForSlaver = default;
         float bestCaptureDistSq = EngageEnemyRadiusSq;
         int activeDefendersAtCity = 0;
         const float cityDefenseRadiusSq = 280f * 280f;
+
+        bool isSlaver = (attackerTraits & FactionTraits.Slaver) != 0;
 
         if (defenderFacIdx >= 0)
         {
@@ -475,17 +480,18 @@ public sealed class PhysicalCampaignBridge
                 var c = chars.Cold(s);
                 if (c is null || c.Faction != defenderFacIdx) continue;
                 var cid = chars.IdOf(s);
-                if (!chars.IsAlive(cid))
+                if (!chars.IsAlive(cid) || c.Medical?.Dead == true)
                 {
                     _unconsciousSinceSeconds.Remove(cid);
                     continue;
                 }
 
-                bool unconscious = c.Medical?.Unconscious == true;
+                // IMPORTANT: PlayingDead, Coma, and Unconscious are ALL downed (cannot be targeted by melee attack!)
+                bool unconsciousOrDowned = c.Medical is { } med && (med.Unconscious || med.Coma || med.PlayingDead);
                 bool fleeing = c.Fleeing;
 
                 bool unconsciousTimedOut = false;
-                if (unconscious)
+                if (unconsciousOrDowned)
                 {
                     if (!_unconsciousSinceSeconds.TryGetValue(cid, out double since))
                     {
@@ -514,7 +520,7 @@ public sealed class PhysicalCampaignBridge
                 float ez = ePos.Z - squadPos.Z;
                 float dSq = ex * ex + ez * ez;
 
-                if (!unconscious && !fleeing)
+                if (!unconsciousOrDowned && !fleeing)
                 {
                     if (dSq < bestCombatDistSq)
                     {
@@ -525,7 +531,34 @@ public sealed class PhysicalCampaignBridge
                 else if (dSq < bestCaptureDistSq)
                 {
                     bestCaptureDistSq = dSq;
-                    nearestFleeingAtCity = cid;
+                    nearestDownedForSlaver = cid;
+                }
+            }
+        }
+
+        bool hasCombatEnemy = !nearestCombatEnemy.Equals(default(CharacterId));
+
+        // 3b. Coup-de-grace execution: when combat ends and no standing enemies remain, execute nearby downed /
+        //     playing-dead / comatose enemies on the spot (for non-slaver armies) so nobody fakes death and freezes the army!
+        if (!hasCombatEnemy && !isSlaver && defenderFacIdx >= 0)
+        {
+            int hw = Math.Min(chars.HighWater, nextSpan.Length);
+            for (int s = 0; s < hw; s++)
+            {
+                var c = chars.Cold(s);
+                if (c is null || c.Faction != defenderFacIdx) continue;
+                var cid = chars.IdOf(s);
+                if (!chars.IsAlive(cid) || c.Medical is null || c.Medical.Dead) continue;
+                if (!(c.Medical.Unconscious || c.Medical.Coma || c.Medical.PlayingDead)) continue;
+
+                var ePos = nextSpan[s].Position;
+                float ex = ePos.X - squadPos.X;
+                float ez = ePos.Z - squadPos.Z;
+                if ((ex * ex + ez * ez) <= ExecuteEnemyRadiusSq)
+                {
+                    _scratchMedicalEvents.Clear();
+                    c.Medical.Kill(_scratchMedicalEvents);
+                    _unconsciousSinceSeconds.Remove(cid);
                 }
             }
         }
@@ -538,7 +571,7 @@ public sealed class PhysicalCampaignBridge
             var mid = squad.Members[m];
             if (!chars.IsAlive(mid) || !chars.TryResolveNext(mid, out int mSlot)) continue;
             var mCold = chars.Cold(mSlot);
-            if (mCold?.Medical?.Unconscious == true)
+            if (mCold?.Medical is { } mm && (mm.Unconscious || mm.Coma))
             {
                 if (downedAlly.Equals(default(CharacterId))) downedAlly = mid;
             }
@@ -548,24 +581,21 @@ public sealed class PhysicalCampaignBridge
             }
         }
 
-        bool hasCombatEnemy = !nearestCombatEnemy.Equals(default(CharacterId));
-        bool hasDownedOrFleeingEnemy = !nearestFleeingAtCity.Equals(default(CharacterId));
+        bool hasDownedForSlaver = isSlaver && !nearestDownedForSlaver.Equals(default(CharacterId));
         bool hasDownedAlly = !downedAlly.Equals(default(CharacterId));
-        bool isSlaver = (attackerTraits & FactionTraits.Slaver) != 0;
-        bool isFanatic = (attackerTraits & FactionTraits.Fanatic) != 0;
         int aliveAttackers = 0;
         army.SteerTickCount++;
-        bool periodicRefresh = (army.SteerTickCount % 3) == 1;
+        bool periodicRefresh = (army.SteerTickCount % 2) == 1;
         bool allyRescueAssigned = false;
         bool allyHealAssigned = false;
         int prisonerEscortAssigned = 0;
-        const int maxEscortOrExecutionGuards = 2;
+        const int maxEscortGuards = 2;
 
         // 5. Priority:
-        //    - Fight conscious enemies together
-        //    - Heal/carry downed allies
-        //    - Max 2 guards handle downed/fleeing enemies (Slaver/Fanatic -> shackle/enslave & escort back; others -> execute)
-        //    - Main body of the army ALWAYS resumes marching toward the target city (never stalls!)
+        //    - Fight standing conscious enemies together
+        //    - Heal/carry downed allies (max 2 medics/carriers)
+        //    - Slaver factions assign max 2 guards to shackle/enslave downed enemies
+        //    - Main body of the army ALWAYS resumes marching immediately toward the target city!
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -573,7 +603,7 @@ public sealed class PhysicalCampaignBridge
             aliveAttackers++;
 
             var cold = chars.Cold(slot);
-            if (cold is null || cold.InCombat || cold.Medical?.Unconscious == true) continue;
+            if (cold is null || cold.InCombat || (cold.Medical is { } cm && (cm.Unconscious || cm.Coma))) continue;
 
             if (hasCombatEnemy)
             {
@@ -589,25 +619,10 @@ public sealed class PhysicalCampaignBridge
                 allyRescueAssigned = true;
                 world.GiveOrder(memberId, TaskType.Pickup, target: downedAlly, queued: false);
             }
-            else if (hasDownedOrFleeingEnemy && prisonerEscortAssigned < maxEscortOrExecutionGuards && periodicRefresh && (nearCity || healthyAttackers >= 6))
+            else if (hasDownedForSlaver && prisonerEscortAssigned < maxEscortGuards && periodicRefresh && (nearCity || healthyAttackers >= 6))
             {
                 prisonerEscortAssigned++;
-                if (isSlaver)
-                {
-                    // Shackle/enslave downed enemies on the spot and deliver them back to allied territory
-                    world.GiveOrder(memberId, TaskType.CaptureNewSlaves, target: nearestFleeingAtCity, queued: false);
-                }
-                else if (isFanatic)
-                {
-                    // Holy Nation captures/imprisons heretics or executes them
-                    TaskType task = nearCity ? TaskType.FindCageAndPutIn : TaskType.CaptureNewSlaves;
-                    world.GiveOrder(memberId, task, target: nearestFleeingAtCity, queued: false);
-                }
-                else
-                {
-                    // Non-slaver factions execute downed enemies cleanly while the rest of the army marches on
-                    world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestFleeingAtCity, queued: false);
-                }
+                world.GiveOrder(memberId, TaskType.CaptureNewSlaves, target: nearestDownedForSlaver, queued: false);
             }
             else if (periodicRefresh)
             {
@@ -760,7 +775,7 @@ public sealed class PhysicalCampaignBridge
         int end = summary.IndexOf(']', idx);
         if (end <= idx) return fallback;
         return int.TryParse(summary.AsSpan(idx, end - idx), out int parsed)
-            ? Math.Clamp(parsed, 10, MaxSoldiersPerPlatoon * MaxPlatoonsPerExpedition)
+            ? Math.Clamp(parsed, 15, 80)
             : fallback;
     }
 

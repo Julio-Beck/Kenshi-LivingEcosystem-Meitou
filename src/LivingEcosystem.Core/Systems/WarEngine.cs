@@ -188,20 +188,20 @@ public sealed class WarEngine
 
     public static int ComputeRequiredInvasionForce(FactionState attacker, TownState targetTown)
     {
-        double fortificationMult = targetTown.GarrisonStrength > 20 ? 1.20 : 1.0;
-        double targetDefense = targetTown.GarrisonStrength * (0.60 + targetTown.GarrisonQuality / 100.0) * fortificationMult;
+        double fortificationMult = targetTown.GarrisonStrength > 20 ? 1.25 : 1.0;
+        double targetDefense = targetTown.GarrisonStrength * (0.65 + targetTown.GarrisonQuality / 100.0) * fortificationMult;
 
         double unitQuality = 1.0;
-        if (attacker.HasTrait(FactionTraits.Honorable)) unitQuality = 1.45;       // Shek elite warriors
-        else if (attacker.HasTrait(FactionTraits.Scientific)) unitQuality = 1.30; // Tech Hunters
+        if (attacker.HasTrait(FactionTraits.Honorable)) unitQuality = 1.35;       // Shek elite warriors
+        else if (attacker.HasTrait(FactionTraits.Scientific)) unitQuality = 1.25; // Tech Hunters
         else if (attacker.HasTrait(FactionTraits.Fanatic)) unitQuality = 1.15;    // Holy Nation Paladins
         else if (attacker.HasTrait(FactionTraits.Slaver) || attacker.HasTrait(FactionTraits.Mercantile)) unitQuality = 1.10; // UC Samurai
         else if (attacker.HasTrait(FactionTraits.MinorBandit) || attacker.HasTrait(FactionTraits.Criminal)) unitQuality = 0.90;
 
         unitQuality += attacker.TechLevel * 0.05;
-        int rawNeeded = (int)Math.Ceiling((targetDefense / unitQuality) * 1.10);
-        // Bounded to 10..32 to keep GPU/FPS smooth while still forming realistic multi-platoon armies
-        return Math.Clamp(rawNeeded, 10, 32);
+        int rawNeeded = (int)Math.Ceiling((targetDefense / unitQuality) * 1.15);
+        // Real conquering armies: 15..80 soldiers scaled to actual target city defense (no artificial 32-man cap)
+        return Math.Clamp(rawNeeded, 15, 80);
     }
 
     public static int GetMandatoryGarrisonReserve(TownState town, bool isFrontline)
