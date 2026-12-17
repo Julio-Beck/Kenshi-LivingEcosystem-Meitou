@@ -66,6 +66,16 @@ public sealed class LivingEcosystemPanelUi
             tooltip: "Open/Close LivingEcosystem City & Faction Status panel.",
             order: 20);
 
+        // 2b. World Map (M) toolbar cheat button to reveal all towns on the map
+        ui.AddOverviewTabButton(
+            MeitouOverviewTab.Map,
+            "le_reveal_map_btn",
+            "Reveal Map",
+            isActive: _ => false,
+            onClick: ctx => ctx.Enqueue(new Commands.RevealAllTownsCommand { Tick = _context.Tick }),
+            tooltip: "Cheat: Reveal & explore all towns on the World Map so you can see all cities and territories.",
+            order: 30);
+
         // 3. Main HUD Command Dock Nav Button
         ui.AddNavButton(
             "le_world_nav",
@@ -110,8 +120,11 @@ public sealed class LivingEcosystemPanelUi
         });
 
         // 5. Standalone Draggable Native Panel
+        // IMPORTANT: ModInterface.OpenWindow(PanelId) passes ModObjects.WindowScreen(modId, PanelId) = "mod:<modId>:<id>"
+        // into ModHudHost.OpenPanel(), so we register under that exact prefixed key so OpenWindow/CloseWindow/IsWindowOpen match!
+        string screenKey = $"mod:{_context.Id}:{PanelId}";
         ui.AddPanel(
-            PanelId,
+            screenKey,
             new MeitouPanelOptions(
                 Title: "Living Ecosystem — Geopolitics & City Status",
                 Width: 460f,

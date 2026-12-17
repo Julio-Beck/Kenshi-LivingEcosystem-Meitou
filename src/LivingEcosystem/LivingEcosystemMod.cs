@@ -218,7 +218,19 @@ public sealed class LivingEcosystemMod : IMod
             return ExportDiagnosticBundle(logger, c.Folder, null);
         }, hasField: false);
 
+        c.AddDebugCommand("LE: Reveal All Towns (Map Cheat)", d =>
+        {
+            d.Enqueue(new RevealAllTownsCommand { Tick = d.Tick });
+            return "Queued Reveal All Towns on World Map.";
+        }, hasField: false);
+
         // 8. Register Developer Console Commands for Simulation & Diplomacy
+        c.AddConsoleCommand("le-reveal-map", "le-reveal-map", "Cheat: Reveal & explore all towns on the World Map.", ctx =>
+        {
+            ctx.Enqueue(new RevealAllTownsCommand { Tick = ctx.Tick });
+            return "Queued Reveal All Towns on World Map.";
+        });
+
         c.AddConsoleCommand("le-status", "le-status", "Show LivingEcosystem strategic summary and recent events.", ctx =>
         {
             var snap = ctx.Snapshot?.Extra<EcosystemSnapshot>();

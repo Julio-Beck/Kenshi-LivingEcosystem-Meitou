@@ -191,6 +191,29 @@ public sealed class LivingEcosystemSystem :
                         _logger.Debug(_engine.State.StrategicTick, LogSegment.Commands, "SyncSettingsCommand",
                             $"Synced simulation settings (interval={_strategicTickInterval}, prices={_enableDynamicPrices})");
                     break;
+
+                case RevealAllTownsCommand reveal:
+                    var pop = world.SystemOf<Meitou.Simulation.Population.PopulationSystem>();
+                    var playerFac = world.Players.SeatOf(reveal)?.Faction
+                        ?? (world.Players.Factions.Count > 0 ? world.Players.Factions[0] : null);
+                    if (pop is not null && playerFac is not null)
+                    {
+                        int revealedCount = 0;
+                        var sites = pop.Data.Sites;
+                        for (int s = 0; s < sites.Count; s++)
+                        {
+                            var site = sites[s];
+                            if (playerFac.Know(site.Index, Meitou.Simulation.Player.TownKnowledge.Discovered | Meitou.Simulation.Player.TownKnowledge.Explored))
+                            {
+                                revealedCount++;
+                            }
+                        }
+                        world.Post($"[LivingEcosystem] Revealed {revealedCount} towns on the World Map (Total sites={sites.Count}).");
+                        if (_logger.IsEnabled(LogSegment.Commands, LogLevel.Info))
+                            _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "RevealAllTowns",
+                                $"Revealed {revealedCount} towns on the World Map", $"TotalSites={sites.Count}");
+                    }
+                    break;
             }
         }
 

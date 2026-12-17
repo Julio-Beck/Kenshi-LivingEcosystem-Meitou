@@ -23,3 +23,5 @@ public sealed record TriggerShortageCommand(string TownId, CommodityCategory Com
 public sealed record SyncSettingsCommand(
     int StrategicTickInterval,
     bool EnableDynamicPrices) : SimCommand, IPausedCommand;
+
+public sealed record RevealAllTownsCommand() : SimCommand, IPausedCommand;
