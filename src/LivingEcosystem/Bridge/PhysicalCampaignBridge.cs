@@ -27,6 +27,7 @@ public sealed class PhysicalCampaignBridge
     private const float ArrivalRadiusSq = 180f * 180f;
     private const float EngageEnemyRadiusSq = 240f * 240f;
     private const float LocalWaypointStep = 550f;
+    private const double UnconsciousDisregardSeconds = 100.0;
 
     private readonly EcosystemLogger _logger;
 
@@ -35,8 +36,9 @@ public sealed class PhysicalCampaignBridge
     private readonly Dictionary<string, string> _factionToMilitaryTemplate = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _townToSiteIndex = new(StringComparer.Ordinal);
 
-    // Live tracked war platoons (rebuilt from Platoon.ModTags on load, never breaks determinism)
+    // Live tracked war platoons & per-defender unconscious timers (runtime only, never hashed)
     private readonly List<TrackedArmy> _trackedArmies = new(MaxActiveWarPlatoons);
+    private readonly Dictionary<CharacterId, double> _unconsciousSinceSeconds = new();
     private long _lastProcessedEventSeq;
     private bool _indexed;
 
@@ -68,6 +70,7 @@ public sealed class PhysicalCampaignBridge
         _factionToMilitaryTemplate.Clear();
         _townToSiteIndex.Clear();
         _trackedArmies.Clear();
+        _unconsciousSinceSeconds.Clear();
         _indexed = false;
 
         var pop = world.SystemOf<PopulationSystem>();
@@ -257,7 +260,7 @@ public sealed class PhysicalCampaignBridge
             if (platoon.State == PlatoonState.Loaded)
             {
                 // Loaded in 3D: actively steer into combat and check real 3D defender count!
-                var (aliveAttackers, aliveDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx);
+                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits);
 
                 if (aliveAttackers == 0)
                 {
@@ -271,8 +274,8 @@ public sealed class PhysicalCampaignBridge
                 {
                     army.AssaultChecksIn3D++;
                     // Require at least 3 checks at the city gates so town guards are definitely loaded,
-                    // and ONLY conquer if ALL defending guards in the city have been defeated!
-                    if (army.AssaultChecksIn3D >= 3 && aliveDefenders == 0 &&
+                    // and conquer once 0 active defenders remain (unconscious > 100s or fleeing defenders no longer hold the city!)
+                    if (army.AssaultChecksIn3D >= 3 && activeDefenders == 0 &&
                         state.Factions.TryGetValue(targetTown.OwnerFactionId, out var defFac))
                     {
                         bool raze = atkFac.HasTrait(FactionTraits.MinorBandit) || atkFac.HasTrait(FactionTraits.Criminal);
@@ -280,6 +283,10 @@ public sealed class PhysicalCampaignBridge
                             state, atkFac, defFac, targetTown,
                             raze ? ConquestOutcome.Razed : ConquestOutcome.Annexed,
                             _logger);
+                        if (raze)
+                        {
+                            TryRazeTownBuildings(world, pop, state, targetTown.TownId);
+                        }
                         PopulationSystem.HoldPlatoon(world, platoon.Id, ModId, held: false);
                         _trackedArmies.RemoveAt(i);
                         changed = true;
@@ -309,7 +316,7 @@ public sealed class PhysicalCampaignBridge
             }
         }
 
-        // 2. Process newly emitted Layer 1 CampaignDispatched & TownConquered events
+        // 2. Process newly emitted Layer 1 CampaignDispatched, TownConquered & TownRazed events
         if (processEvents)
         {
             var events = state.RecentEvents;
@@ -329,6 +336,13 @@ public sealed class PhysicalCampaignBridge
                 else if (ev.Kind == EcosystemEventKind.TownConquered)
                 {
                     if (TryApplyPhysicalConquest(world, pop, state, ev.PrimaryId, ev.SecondaryId))
+                    {
+                        changed = true;
+                    }
+                }
+                else if (ev.Kind == EcosystemEventKind.TownRazed)
+                {
+                    if (TryRazeTownBuildings(world, pop, state, ev.SecondaryId))
                     {
                         changed = true;
                     }
@@ -372,7 +386,12 @@ public sealed class PhysicalCampaignBridge
         return false;
     }
 
-    private static (int AliveAttackers, int AliveDefenders) SteerLoadedWarSquad(World world, Platoon platoon, TrackedArmy army, int defenderFacIdx)
+    private (int AliveAttackers, int ActiveDefenders) SteerLoadedWarSquad(
+        World world,
+        Platoon platoon,
+        TrackedArmy army,
+        int defenderFacIdx,
+        FactionTraits attackerTraits)
     {
         if (platoon.SquadId < 0) return (0, 1);
         var squad = world.Squads.Find(platoon.SquadId);
@@ -432,10 +451,16 @@ public sealed class PhysicalCampaignBridge
 
         squad.PatrolPoint = new Vector2(moveTarget.X, moveTarget.Z);
 
-        // 3. Find nearest living defender near the squad AND count living defenders holding the city
-        CharacterId nearestEnemy = default;
-        float bestEnemyDistSq = EngageEnemyRadiusSq;
-        int aliveDefendersAtCity = 0;
+        // 3. Find nearest defender to fight/pursue AND count active defenders still holding the city:
+        //    - Conscious standing defenders count.
+        //    - Unconscious defenders count for up to 100 in-game seconds; past 100s they are disregarded!
+        //    - Fleeing defenders do NOT hold the city, and attackers can pursue/kill/imprison/enslave them!
+        double simSeconds = world.Tick * (double)world.TickSeconds;
+        CharacterId nearestCombatEnemy = default;
+        float bestCombatDistSq = EngageEnemyRadiusSq;
+        CharacterId nearestFleeingOrDowned = default;
+        float bestCaptureDistSq = EngageEnemyRadiusSq;
+        int activeDefendersAtCity = 0;
         const float cityDefenseRadiusSq = 280f * 280f;
 
         if (defenderFacIdx >= 0)
@@ -446,34 +471,70 @@ public sealed class PhysicalCampaignBridge
                 var c = chars.Cold(s);
                 if (c is null || c.Faction != defenderFacIdx) continue;
                 var cid = chars.IdOf(s);
-                if (!chars.IsAlive(cid)) continue;
+                if (!chars.IsAlive(cid))
+                {
+                    _unconsciousSinceSeconds.Remove(cid);
+                    continue;
+                }
+
+                bool unconscious = c.Medical.Unconscious;
+                bool fleeing = c.Fleeing;
+
+                bool unconsciousTimedOut = false;
+                if (unconscious)
+                {
+                    if (!_unconsciousSinceSeconds.TryGetValue(cid, out double since))
+                    {
+                        _unconsciousSinceSeconds[cid] = simSeconds;
+                        since = simSeconds;
+                    }
+                    unconsciousTimedOut = (simSeconds - since) >= UnconsciousDisregardSeconds;
+                }
+                else
+                {
+                    _unconsciousSinceSeconds.Remove(cid);
+                }
 
                 var ePos = nextSpan[s].Position;
 
                 float tdx = ePos.X - army.TargetPos.X;
                 float tdz = ePos.Z - army.TargetPos.Z;
-                if ((tdx * tdx + tdz * tdz) <= cityDefenseRadiusSq)
+                bool insideCity = (tdx * tdx + tdz * tdz) <= cityDefenseRadiusSq;
+
+                // Counts as holding the city unless fleeing OR unconscious > 100 in-game seconds
+                if (insideCity && !fleeing && !unconsciousTimedOut)
                 {
-                    aliveDefendersAtCity++;
+                    activeDefendersAtCity++;
                 }
 
                 float ex = ePos.X - squadPos.X;
                 float ez = ePos.Z - squadPos.Z;
                 float dSq = ex * ex + ez * ez;
-                if (dSq < bestEnemyDistSq)
+
+                if (!unconscious && !fleeing)
                 {
-                    bestEnemyDistSq = dSq;
-                    nearestEnemy = cid;
+                    if (dSq < bestCombatDistSq)
+                    {
+                        bestCombatDistSq = dSq;
+                        nearestCombatEnemy = cid;
+                    }
+                }
+                else if (dSq < bestCaptureDistSq)
+                {
+                    bestCaptureDistSq = dSq;
+                    nearestFleeingOrDowned = cid;
                 }
             }
         }
 
-        bool hasEnemy = !nearestEnemy.Equals(default(CharacterId));
+        bool hasCombatEnemy = !nearestCombatEnemy.Equals(default(CharacterId));
+        bool hasFleeingOrDowned = !nearestFleeingOrDowned.Equals(default(CharacterId));
+        bool isSlaver = (attackerTraits & FactionTraits.Slaver) != 0;
         int aliveAttackers = 0;
         army.SteerTickCount++;
-        bool periodicRefresh = (army.SteerTickCount % 4) == 1; // Every ~60 SlowWorld ticks instead of spamming every 15
+        bool periodicRefresh = (army.SteerTickCount % 4) == 1;
 
-        // 4. Issue combat orders immediately when enemies are in range, or march orders smoothly without interrupting active walks
+        // 4. Issue combat orders immediately, or pursue/enslave/cage fleeing defenders, or march smoothly
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -483,9 +544,17 @@ public sealed class PhysicalCampaignBridge
             var cold = chars.Cold(slot);
             if (cold is null || cold.InCombat) continue;
 
-            if (hasEnemy)
+            if (hasCombatEnemy)
             {
-                world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestEnemy, queued: false);
+                world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestCombatEnemy, queued: false);
+            }
+            else if (hasFleeingOrDowned && periodicRefresh)
+            {
+                // Slaver factions try to enslave downed/fleeing defenders; others imprison or finish them off
+                TaskType pursuitTask = isSlaver
+                    ? TaskType.CaptureNewSlaves
+                    : (m % 2 == 0 ? TaskType.FindCageAndPutIn : TaskType.UnprovokedFocusedMeleeAttack);
+                world.GiveOrder(memberId, pursuitTask, target: nearestFleeingOrDowned, queued: false);
             }
             else if (periodicRefresh)
             {
@@ -493,7 +562,7 @@ public sealed class PhysicalCampaignBridge
             }
         }
 
-        return (aliveAttackers, aliveDefendersAtCity);
+        return (aliveAttackers, activeDefendersAtCity);
     }
 
     public IReadOnlyList<MarchingArmyView> BuildArmyViews(World world)
@@ -665,6 +734,88 @@ public sealed class PhysicalCampaignBridge
         {
             _logger.Error(state.StrategicTick, LogSegment.Bridge, "PhysicalConquest",
                 $"Failed applying physical conquest for {townId} -> {winnerFactionId}", ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Physically ruins buildings in a razed town (World.Fixtures.SetRuined), intentionally sparing 1-2
+    /// surviving buildings (preferring a Bar first, then a Shop — just like The Hub!).
+    /// </summary>
+    private bool TryRazeTownBuildings(
+        World world,
+        PopulationSystem pop,
+        StrategicWorldState state,
+        string townId)
+    {
+        if (!_townToSiteIndex.TryGetValue(townId, out int siteIdx)) return false;
+        if (siteIdx < 0 || siteIdx >= pop.Data.Sites.Count) return false;
+
+        try
+        {
+            var site = pop.Data.Sites[siteIdx];
+            var buildings = site.Buildings;
+            if (buildings is null || buildings.Count == 0) return false;
+
+            // Pick up to 2 survivor buildings (1st priority: Bar/Tavern, 2nd priority: Shop or intact house)
+            string? sparedBarKey = null;
+            string? sparedShopKey = null;
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                var b = buildings[i];
+                if (b.Destroyed || b.IsWall || b.IsGate || string.IsNullOrEmpty(b.Key)) continue;
+                if (sparedBarKey is null && b.IsBar)
+                {
+                    sparedBarKey = b.Key;
+                }
+                else if (sparedShopKey is null && b.IsShop && b.Key != sparedBarKey)
+                {
+                    sparedShopKey = b.Key;
+                }
+            }
+
+            // Fallback: if the town had no bar/shop, spare 1 intact house
+            if (sparedBarKey is null && sparedShopKey is null)
+            {
+                for (int i = 0; i < buildings.Count; i++)
+                {
+                    var b = buildings[i];
+                    if (!b.Destroyed && !b.IsWall && !b.IsGate && b.CanHouse && !string.IsNullOrEmpty(b.Key))
+                    {
+                        sparedBarKey = b.Key;
+                        break;
+                    }
+                }
+            }
+
+            int ruinedCount = 0;
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                var b = buildings[i];
+                if (string.IsNullOrEmpty(b.Key)) continue;
+                if (string.Equals(b.Key, sparedBarKey, StringComparison.Ordinal) ||
+                    string.Equals(b.Key, sparedShopKey, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (world.Fixtures.CanRuin(world, b.Key) && world.Fixtures.SetRuined(world, b.Key, destroyed: true))
+                {
+                    ruinedCount++;
+                }
+            }
+
+            if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Warning))
+            {
+                _logger.Warn(state.StrategicTick, LogSegment.Bridge, "PhysicalRaze",
+                    $"Physically razed {site.Record.Name}: {ruinedCount} buildings turned to ruins (spared Bar='{sparedBarKey ?? "none"}', Shop='{sparedShopKey ?? "none"}').");
+            }
+            return ruinedCount > 0;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(state.StrategicTick, LogSegment.Bridge, "PhysicalRaze",
+                $"Failed physically razing buildings in {townId}", ex);
             return false;
         }
     }
