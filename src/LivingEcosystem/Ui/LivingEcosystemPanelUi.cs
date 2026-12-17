@@ -74,7 +74,7 @@ public sealed class LivingEcosystemPanelUi
             isActive: _ => false,
             onClick: _ =>
             {
-                _context.Enqueue(new Commands.RevealAllTownsCommand { Tick = _context.Tick });
+                _context.Enqueue(new Commands.RevealAllTownsCommand { Tick = 0 });
             },
             tooltip: "Cheat: Reveal & explore all towns on the World Map so you can see all cities and territories.",
             order: 30);
@@ -196,7 +196,7 @@ public sealed class LivingEcosystemPanelUi
         if (ui.PaperButton("le_panel_reveal_all", new UiRect(x + w - 92f, y - 2f, 92f, 22f), "Reveal Map", false,
             "Cheat: Reveal ALL towns, outposts, ruins, mines, labs, camps & nests on the World Map"))
         {
-            _context.Enqueue(new Commands.RevealAllTownsCommand { Tick = _context.Tick });
+            _context.Enqueue(new Commands.RevealAllTownsCommand { Tick = 0 });
         }
         y += 24f;
 

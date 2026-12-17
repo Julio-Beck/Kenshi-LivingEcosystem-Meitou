@@ -220,15 +220,15 @@ public sealed class LivingEcosystemMod : IMod
 
         c.AddDebugCommand("LE: Reveal All Towns (Map Cheat)", d =>
         {
-            d.Enqueue(new RevealAllTownsCommand { Tick = d.Tick });
-            return "Queued Reveal All Towns on World Map.";
+            d.Enqueue(new RevealAllTownsCommand { Tick = 0 });
+            return "Revealing all towns, outposts, ruins, mines & camps...";
         }, hasField: false);
 
         // 8. Register Developer Console Commands for Simulation & Diplomacy
         c.AddConsoleCommand("le-reveal-map", "le-reveal-map", "Cheat: Reveal & explore all towns on the World Map.", ctx =>
         {
-            ctx.Enqueue(new RevealAllTownsCommand { Tick = ctx.Tick });
-            return "Queued Reveal All Towns on World Map.";
+            ctx.Enqueue(new RevealAllTownsCommand { Tick = 0 });
+            return "Revealing all towns, outposts, ruins, mines & camps...";
         });
 
         c.AddConsoleCommand("le-status", "le-status", "Show LivingEcosystem strategic summary and recent events.", ctx =>
