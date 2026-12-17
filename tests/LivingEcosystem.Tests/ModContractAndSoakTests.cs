@@ -129,6 +129,24 @@ public sealed class ModContractAndSoakTests
     }
 
     [Fact]
+    public void TerritoryAssetContract_TerritoryDiscPng_IsValidUnder8MbAnd1024Px()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string iconPath = Path.Combine(repoRoot, "mod", "LivingEcosystem", "icons", "territory_disc.png");
+        Assert.True(File.Exists(iconPath), $"Missing map territory icon at {iconPath}");
+
+        byte[] bytes = File.ReadAllBytes(iconPath);
+        Assert.True(bytes.Length > 64 && bytes.Length < 8 * 1024 * 1024);
+        // PNG magic signature
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, bytes[..8]);
+        // Big-endian IHDR width/height
+        int width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+        int height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+        Assert.InRange(width, 64, 1024);
+        Assert.InRange(height, 64, 1024);
+    }
+
+    [Fact]
     public void ManifestContract_EntryTypeImplementsIModWithPublicParameterlessCtor()
     {
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));

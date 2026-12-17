@@ -85,8 +85,23 @@ public sealed class LivingEcosystemMod : IMod
                 onWorldReady: (w, sys) => worldSystems.AddOrUpdate(w, sys)),
             SystemAnchor.AfterPart(StandardParts.Combat));
 
-        // 4. Register Layer 3 UI Extension (Geopolitical Map Markers & Tooltips)
+        // 4. Register Layer 3 UI Extension (Colored Faction Territory Overlay, Map Markers & Tooltips)
         c.AddUi(new LivingEcosystemUiExtension(logger, uiPrefs));
+
+        // 4b. Register Layer 3 Native MeitouUi (World Map Territory Toggle, HUD WORLD Button, Auto-Location Pill & City Status Panel)
+        var panelUi = new LivingEcosystemPanelUi(c, uiPrefs, enabled =>
+        {
+            syncingFromConsole = true;
+            try
+            {
+                settings.SetTerritoryOverlay(enabled, group);
+            }
+            finally
+            {
+                syncingFromConsole = false;
+            }
+        });
+        panelUi.Register();
 
         // 5. Client-side HUD notifications + deferred log.txt drain on host thread (fixes M1, FPS-4, FPS-5: 0 allocs/frame!)
         EcosystemSnapshot? lastFrameSnap = null;

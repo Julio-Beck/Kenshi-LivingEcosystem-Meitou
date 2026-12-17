@@ -1,0 +1,438 @@
+using System.Numerics;
+using LivingEcosystem.Core;
+using LivingEcosystem.Core.Diagnostics;
+using LivingEcosystem.Core.Models;
+using LivingEcosystem.Snapshots;
+using Meitou.Data.Gameplay;
+using Meitou.Simulation;
+using Meitou.Simulation.Factions;
+using Meitou.Simulation.Population;
+
+namespace LivingEcosystem.Bridge;
+
+/// <summary>
+/// Layer 2 (World Bridge — Physical Campaigns & Town Sovereignty):
+/// Translates Layer 1 strategic wars and conquests into real physical NPC platoons marching
+/// along Kenshi's road network to assault enemy cities, and applies physical town version overrides
+/// when a city changes sovereignty.
+/// Strictly bounded (MaxActiveWarPlatoons = 6) for rock-solid FPS.
+/// </summary>
+public sealed class PhysicalCampaignBridge
+{
+    public const string ModId = "living_ecosystem";
+    public const int MaxActiveWarPlatoons = 6;
+    private const int DefaultWarPartySize = 10;
+    private const float ArrivalReleaseRadiusSq = 220f * 220f;
+
+    private readonly EcosystemLogger _logger;
+
+    // Resolved once at WorldReady from live PopulationData (never hashed)
+    private readonly Dictionary<string, int> _factionToIndex = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _factionToMilitaryTemplate = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _townToSiteIndex = new(StringComparer.Ordinal);
+
+    // Live tracked war platoons (rebuilt from Platoon.ModTags on load, never breaks determinism)
+    private readonly List<TrackedArmy> _trackedArmies = new(MaxActiveWarPlatoons);
+    private long _lastProcessedEventSeq;
+    private bool _indexed;
+
+    private sealed class TrackedArmy
+    {
+        public int PlatoonId { get; set; }
+        public string Tag { get; init; } = string.Empty;
+        public string AttackerFactionId { get; init; } = string.Empty;
+        public string AttackerName { get; init; } = string.Empty;
+        public string TargetTownId { get; init; } = string.Empty;
+        public string TargetTownName { get; init; } = string.Empty;
+        public float TargetX { get; init; }
+        public float TargetZ { get; init; }
+        public bool ReleasedForAssault { get; set; }
+    }
+
+    public PhysicalCampaignBridge(EcosystemLogger logger)
+    {
+        _logger = logger;
+    }
+
+    public void InitializeFromWorld(World world, StrategicWorldState state)
+    {
+        _factionToIndex.Clear();
+        _factionToMilitaryTemplate.Clear();
+        _townToSiteIndex.Clear();
+        _trackedArmies.Clear();
+        _indexed = false;
+
+        var pop = world.SystemOf<PopulationSystem>();
+        if (pop is null) return;
+
+        var data = pop.Data;
+
+        // 1. Match Layer 1 factions to live Meitou FactionData indices & military squad templates
+        for (int fIdx = 0; fIdx < data.Factions.Count; fIdx++)
+        {
+            var fac = data.Factions[fIdx];
+            string canonical = MatchCanonicalFactionId(fac.BaseName) ?? MatchCanonicalFactionId(fac.Name) ?? "";
+            if (string.IsNullOrEmpty(canonical)) continue;
+
+            if (!_factionToIndex.ContainsKey(canonical))
+            {
+                _factionToIndex[canonical] = fIdx;
+            }
+
+            if (!_factionToMilitaryTemplate.ContainsKey(canonical))
+            {
+                string? tpl = PickMilitaryTemplate(fac);
+                if (!string.IsNullOrEmpty(tpl))
+                {
+                    _factionToMilitaryTemplate[canonical] = tpl;
+                }
+            }
+        }
+
+        // 2. Match Layer 1 towns to live Meitou TownSite indices
+        var towns = state.GetTownsSpan();
+        for (int sIdx = 0; sIdx < data.Sites.Count; sIdx++)
+        {
+            var site = data.Sites[sIdx];
+            string normName = ItemCategoryMapper.NormalizeTownKey(site.Record.Name);
+            string normId = ItemCategoryMapper.NormalizeTownKey(site.Record.Id);
+
+            for (int t = 0; t < towns.Length; t++)
+            {
+                var town = towns[t];
+                if (_townToSiteIndex.ContainsKey(town.TownId)) continue;
+
+                string targetKey = ItemCategoryMapper.NormalizeTownKey(town.Name);
+                if (string.Equals(normName, targetKey, StringComparison.Ordinal) ||
+                    string.Equals(normId, targetKey, StringComparison.Ordinal))
+                {
+                    _townToSiteIndex[town.TownId] = sIdx;
+                    break;
+                }
+            }
+        }
+
+        // 3. Re-attach any mod-spawned war platoons restored from a save
+        foreach (var p in world.Platoons.All)
+        {
+            if (p.Dead || !p.ModTags.TryGetValue(ModId, out var tag)) continue;
+            if (!tag.StartsWith("war:", StringComparison.Ordinal)) continue;
+
+            var parts = tag.Split(':');
+            if (parts.Length < 3) continue;
+
+            string atkId = parts[1];
+            string tgtTownId = parts[2];
+            if (!state.Towns.TryGetValue(tgtTownId, out var tgtTown)) continue;
+            string atkName = state.Factions.TryGetValue(atkId, out var atkFac) ? atkFac.Name : atkId;
+
+            _trackedArmies.Add(new TrackedArmy
+            {
+                PlatoonId = p.Id,
+                Tag = tag,
+                AttackerFactionId = atkId,
+                AttackerName = atkName,
+                TargetTownId = tgtTownId,
+                TargetTownName = tgtTown.Name,
+                TargetX = tgtTown.X,
+                TargetZ = tgtTown.Z,
+                ReleasedForAssault = !p.Held
+            });
+        }
+
+        _lastProcessedEventSeq = state.RecentEvents.Count > 0
+            ? state.RecentEvents[^1].Sequence
+            : 0;
+        _indexed = true;
+
+        if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+        {
+            _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalBridge.Init",
+                $"Mapped {_factionToIndex.Count} factions ({_factionToMilitaryTemplate.Count} military templates), {_townToSiteIndex.Count} town sites, {_trackedArmies.Count} restored war platoons.");
+        }
+    }
+
+    /// <summary>
+    /// Called on SlowWorld (serial phase). Advances marching platoons, releases them to fight at city gates,
+    /// spawns new physical war parties for newly resolved battles, and applies town conquests.
+    /// Returns true if any visible army state changed (to trigger snapshot refresh).
+    /// </summary>
+    public bool Tick(World world, StrategicWorldState state)
+    {
+        if (!_indexed) return false;
+        var pop = world.SystemOf<PopulationSystem>();
+        if (pop is null) return false;
+
+        bool changed = false;
+
+        // 1. Update existing tracked marching platoons (arrive -> release hold so native AI assaults!)
+        for (int i = _trackedArmies.Count - 1; i >= 0; i--)
+        {
+            var army = _trackedArmies[i];
+            var platoon = world.Platoons.Find(army.PlatoonId);
+            if (platoon is null || platoon.Dead)
+            {
+                _trackedArmies.RemoveAt(i);
+                changed = true;
+                continue;
+            }
+
+            if (!army.ReleasedForAssault)
+            {
+                float dx = platoon.Position.X - army.TargetX;
+                float dz = platoon.Position.Y - army.TargetZ;
+                if (platoon.ModArrived || (dx * dx + dz * dz) <= ArrivalReleaseRadiusSq)
+                {
+                    PopulationSystem.HoldPlatoon(world, platoon.Id, ModId, held: false);
+                    army.ReleasedForAssault = true;
+                    changed = true;
+
+                    if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+                    {
+                        _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Assault",
+                            $"{army.AttackerName} war party (platoon #{platoon.Id}) reached {army.TargetTownName} and engaged!");
+                    }
+                }
+            }
+        }
+
+        // 2. Process newly emitted Layer 1 War & Conquest events
+        var events = state.RecentEvents;
+        for (int i = 0; i < events.Count; i++)
+        {
+            var ev = events[i];
+            if (ev.Sequence <= _lastProcessedEventSeq) continue;
+            _lastProcessedEventSeq = ev.Sequence;
+
+            if (ev.Kind == EcosystemEventKind.BattleResolved)
+            {
+                if (TryDispatchWarParty(world, pop, state, ev.PrimaryId, ev.SecondaryId))
+                {
+                    changed = true;
+                }
+            }
+            else if (ev.Kind == EcosystemEventKind.TownConquered)
+            {
+                if (TryApplyPhysicalConquest(world, pop, state, ev.PrimaryId, ev.SecondaryId))
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        return changed || _trackedArmies.Count > 0;
+    }
+
+    public IReadOnlyList<MarchingArmyView> BuildArmyViews(World world)
+    {
+        if (_trackedArmies.Count == 0) return Array.Empty<MarchingArmyView>();
+
+        var views = new List<MarchingArmyView>(_trackedArmies.Count);
+        for (int i = 0; i < _trackedArmies.Count; i++)
+        {
+            var army = _trackedArmies[i];
+            var p = world.Platoons.Find(army.PlatoonId);
+            if (p is null || p.Dead) continue;
+
+            views.Add(new MarchingArmyView(
+                p.Id,
+                army.AttackerFactionId,
+                army.AttackerName,
+                army.TargetTownId,
+                army.TargetTownName,
+                p.Position.X,
+                p.Position.Y,
+                army.ReleasedForAssault));
+        }
+        return views;
+    }
+
+    private bool TryDispatchWarParty(
+        World world,
+        PopulationSystem pop,
+        StrategicWorldState state,
+        string attackerId,
+        string targetTownId)
+    {
+        if (_trackedArmies.Count >= MaxActiveWarPlatoons) return false;
+        if (!_factionToIndex.TryGetValue(attackerId, out int factionIdx)) return false;
+        if (!_factionToMilitaryTemplate.TryGetValue(attackerId, out var templateId)) return false;
+        if (!state.Towns.TryGetValue(targetTownId, out var targetTown)) return false;
+
+        // Avoid duplicating an army already marching from the same attacker to the same town
+        string tag = $"war:{attackerId}:{targetTownId}";
+        for (int i = 0; i < _trackedArmies.Count; i++)
+        {
+            if (string.Equals(_trackedArmies[i].Tag, tag, StringComparison.Ordinal))
+                return false;
+        }
+
+        // Find attacker's nearest intact town to launch from
+        var originTown = FindNearestOwnedTown(state, attackerId, targetTown.X, targetTown.Z);
+        if (originTown is null) return false;
+
+        int homeSite = _townToSiteIndex.TryGetValue(originTown.TownId, out int s) ? s : -1;
+        var originPos = new Vector2(originTown.X, originTown.Z);
+        var targetPos = new Vector2(targetTown.X, targetTown.Z);
+
+        try
+        {
+            int platoonId = pop.SpawnPlatoon(
+                world,
+                factionIdx,
+                templateId,
+                homeSite,
+                originPos,
+                minRadius: 80f,
+                maxRadius: 240f,
+                money: 500,
+                maxMembers: DefaultWarPartySize);
+
+            if (platoonId < 0) return false;
+
+            var platoon = world.Platoons.Find(platoonId);
+            if (platoon is not null)
+            {
+                platoon.ModTags[ModId] = tag;
+            }
+
+            PopulationSystem.HoldPlatoon(world, platoonId, ModId, held: true);
+            PopulationSystem.SendPlatoon(world, platoonId, ModId, targetPos);
+
+            string atkName = state.Factions.TryGetValue(attackerId, out var atkFac) ? atkFac.Name : attackerId;
+            _trackedArmies.Add(new TrackedArmy
+            {
+                PlatoonId = platoonId,
+                Tag = tag,
+                AttackerFactionId = attackerId,
+                AttackerName = atkName,
+                TargetTownId = targetTownId,
+                TargetTownName = targetTown.Name,
+                TargetX = targetTown.X,
+                TargetZ = targetTown.Z,
+                ReleasedForAssault = false
+            });
+
+            if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+            {
+                _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Dispatched",
+                    $"Spawned physical {atkName} war party (platoon #{platoonId}, template={templateId}) at {originTown.Name} marching to {targetTown.Name}!");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Dispatched",
+                $"Failed spawning physical war party for {attackerId} -> {targetTownId}", ex);
+            return false;
+        }
+    }
+
+    private bool TryApplyPhysicalConquest(
+        World world,
+        PopulationSystem pop,
+        StrategicWorldState state,
+        string winnerFactionId,
+        string townId)
+    {
+        if (!_townToSiteIndex.TryGetValue(townId, out int siteIdx)) return false;
+        if (!_factionToIndex.TryGetValue(winnerFactionId, out int winnerFacIdx)) return false;
+
+        try
+        {
+            var site = pop.Data.Sites[siteIdx];
+            var winnerFac = pop.Data.Factions[winnerFacIdx];
+
+            // 1. Check if the vanilla TOWN record has a matching OverrideTown for the winning faction
+            string? matchingOverrideId = null;
+            var overrides = site.Record.OverrideTown;
+            if (overrides is not null && overrides.Count > 0)
+            {
+                var allTowns = TownData.LoadAll(pop.Data.Db);
+                for (int i = 0; i < overrides.Count; i++)
+                {
+                    string ovId = overrides[i].Id;
+                    for (int j = 0; j < allTowns.Count; j++)
+                    {
+                        if (string.Equals(allTowns[j].Id, ovId, StringComparison.Ordinal) &&
+                            string.Equals(allTowns[j].Faction, winnerFac.Id, StringComparison.Ordinal))
+                        {
+                            matchingOverrideId = ovId;
+                            break;
+                        }
+                    }
+                    if (matchingOverrideId is not null) break;
+                }
+            }
+
+            bool switched = false;
+            if (matchingOverrideId is not null)
+            {
+                // ApplyTownVersion succeeds cleanly when the town's zone is unloaded
+                switched = pop.ApplyTownVersion(world, siteIdx, matchingOverrideId);
+            }
+
+            if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+            {
+                _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalConquest",
+                    $"Conquest of {site.Record.Name} by {winnerFac.Name}: Override={matchingOverrideId ?? "none"}, Applied={switched}");
+            }
+
+            // 2. Also send a conquering garrison patrol to occupy the town physically
+            TryDispatchWarParty(world, pop, state, winnerFactionId, townId);
+            return switched;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(state.StrategicTick, LogSegment.Bridge, "PhysicalConquest",
+                $"Failed applying physical conquest for {townId} -> {winnerFactionId}", ex);
+            return false;
+        }
+    }
+
+    private static TownState? FindNearestOwnedTown(StrategicWorldState state, string factionId, float x, float z)
+    {
+        var towns = state.GetTownsSpan();
+        TownState? best = null;
+        double bestDistSq = double.MaxValue;
+
+        for (int i = 0; i < towns.Length; i++)
+        {
+            var t = towns[i];
+            if (t.IsRazed || !string.Equals(t.OwnerFactionId, factionId, StringComparison.Ordinal)) continue;
+            double dx = t.X - x;
+            double dz = t.Z - z;
+            double dSq = dx * dx + dz * dz;
+            if (dSq < bestDistSq)
+            {
+                bestDistSq = dSq;
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    private static string? PickMilitaryTemplate(FactionData fac)
+    {
+        if (fac.SpecialSquads is { Count: > 0 }) return fac.SpecialSquads[0].Id;
+        if (fac.Squads is { Count: > 0 }) return fac.Squads[0].Id;
+        if (fac.Residents is { Count: > 0 }) return fac.Residents[0].Id;
+        if (fac.SquadDefault is { Count: > 0 }) return fac.SquadDefault[0].Id;
+        return null;
+    }
+
+    public static string? MatchCanonicalFactionId(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string lower = name.Trim().ToLowerInvariant();
+        if (lower.Contains("holy nation")) return "holy_nation";
+        if (lower.Contains("shek kingdom")) return "shek_kingdom";
+        if (lower.Contains("united cities")) return "united_cities";
+        if (lower.Contains("tech hunters")) return "tech_hunters";
+        if (lower.Contains("flotsam")) return "flotsam_ninjas";
+        if (lower.Contains("deadcat")) return "deadcat";
+        if (lower.Contains("traders guild")) return "traders_guild";
+        if (lower.Contains("dust bandits")) return "dust_bandits";
+        return null;
+    }
+}

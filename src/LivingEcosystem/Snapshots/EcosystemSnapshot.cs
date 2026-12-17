@@ -5,7 +5,7 @@ namespace LivingEcosystem.Snapshots;
 
 /// <summary>
 /// Immutable host-thread snapshot published via ISnapshotSource (WorldSnapshot.Extras).
-/// UI extensions, map markers, frame notifications (M1), and console commands read this safely without touching World.
+/// UI extensions, colored territory overlays, native panels, frame notifications, and console commands read this safely without touching World.
 /// </summary>
 public sealed class EcosystemSnapshot
 {
@@ -14,19 +14,36 @@ public sealed class EcosystemSnapshot
     public IReadOnlyList<TownSnapshotView> Towns { get; init; } = Array.Empty<TownSnapshotView>();
     public IReadOnlyList<FactionSnapshotView> Factions { get; init; } = Array.Empty<FactionSnapshotView>();
     public IReadOnlyList<CaravanSnapshotView> Caravans { get; init; } = Array.Empty<CaravanSnapshotView>();
+    public IReadOnlyList<MarchingArmyView> ActiveArmies { get; init; } = Array.Empty<MarchingArmyView>();
     public IReadOnlyList<string> RecentEvents { get; init; } = Array.Empty<string>();
     public IReadOnlyList<MajorEventView> MajorEvents { get; init; } = Array.Empty<MajorEventView>();
 
-    public static EcosystemSnapshot FromEngine(StrategicSimulationEngine engine)
+    public static EcosystemSnapshot FromEngine(
+        StrategicSimulationEngine engine,
+        IReadOnlyList<MarchingArmyView>? activeArmies = null)
     {
         var state = engine.State;
+
         var towns = new List<TownSnapshotView>(state.Towns.Count);
-        foreach (var t in state.Towns.Values)
+        var townSpan = state.GetTownsSpan();
+        for (int i = 0; i < townSpan.Length; i++)
         {
+            var t = townSpan[i];
+            string ownerName = state.Factions.TryGetValue(t.OwnerFactionId, out var ownerFac)
+                ? ownerFac.Name
+                : t.OwnerFactionId;
+            string origName = state.Factions.TryGetValue(t.OriginalCultureFactionId, out var origFac)
+                ? origFac.Name
+                : t.OriginalCultureFactionId;
+
             towns.Add(new TownSnapshotView(
                 t.TownId,
                 t.Name,
                 t.OwnerFactionId,
+                ownerName,
+                t.OriginalCultureFactionId,
+                origName,
+                t.IsCapital,
                 t.X,
                 t.Z,
                 t.IsRazed,
@@ -42,8 +59,22 @@ public sealed class EcosystemSnapshot
         }
 
         var factions = new List<FactionSnapshotView>(state.Factions.Count);
-        foreach (var f in state.Factions.Values)
+        var factionSpan = state.GetFactionsSpan();
+        for (int i = 0; i < factionSpan.Length; i++)
         {
+            var f = factionSpan[i];
+            string? overlordName = null;
+            if (!string.IsNullOrEmpty(f.OverlordFactionId) &&
+                state.Factions.TryGetValue(f.OverlordFactionId, out var ov))
+            {
+                overlordName = ov.Name;
+            }
+
+            string warNames = f.ActiveWars.Count == 0
+                ? "None"
+                : string.Join(", ", f.ActiveWars.Select(wid =>
+                    state.Factions.TryGetValue(wid, out var wf) ? wf.Name : wid));
+
             factions.Add(new FactionSnapshotView(
                 f.FactionId,
                 f.Name,
@@ -55,15 +86,22 @@ public sealed class EcosystemSnapshot
                 f.Overextension,
                 f.IsEradicated,
                 f.OverlordFactionId,
+                overlordName,
                 f.IsFalseSubmission,
+                f.TaxReliefActive,
+                f.PoliticalHostagesHeldByOverlord > 0,
+                f.OverlordGarrisonPresent,
+                f.TrustWithOverlord,
                 f.ActiveCrisisMeasures.ToString(),
                 f.ActiveWars.Count,
+                warNames,
                 f.VassalFactionIds.Count));
         }
 
         var caravans = new List<CaravanSnapshotView>(state.ActiveCaravans.Count);
-        foreach (var c in state.ActiveCaravans)
+        for (int i = 0; i < state.ActiveCaravans.Count; i++)
         {
+            var c = state.ActiveCaravans[i];
             if (c.IsIntercepted || c.IsCompleted) continue;
             caravans.Add(new CaravanSnapshotView(
                 c.OrderId,
@@ -106,13 +144,63 @@ public sealed class EcosystemSnapshot
             Towns = towns,
             Factions = factions,
             Caravans = caravans,
+            ActiveArmies = activeArmies ?? Array.Empty<MarchingArmyView>(),
             RecentEvents = events,
             MajorEvents = majorEvents
         };
     }
+
+    public FactionSnapshotView? FindFaction(string factionId)
+    {
+        for (int i = 0; i < Factions.Count; i++)
+        {
+            if (string.Equals(Factions[i].FactionId, factionId, StringComparison.Ordinal))
+                return Factions[i];
+        }
+        return null;
+    }
+
+    public TownSnapshotView? FindTown(string townId)
+    {
+        for (int i = 0; i < Towns.Count; i++)
+        {
+            if (string.Equals(Towns[i].TownId, townId, StringComparison.Ordinal))
+                return Towns[i];
+        }
+        return null;
+    }
+
+    public TownSnapshotView? FindNearestTown(float x, float z, float maxRadius)
+    {
+        float bestDistSq = maxRadius * maxRadius;
+        TownSnapshotView? best = null;
+        for (int i = 0; i < Towns.Count; i++)
+        {
+            var t = Towns[i];
+            float dx = t.X - x;
+            float dz = t.Z - z;
+            float dSq = dx * dx + dz * dz;
+            if (dSq <= bestDistSq)
+            {
+                bestDistSq = dSq;
+                best = t;
+            }
+        }
+        return best;
+    }
 }
 
 public sealed record MajorEventView(long Sequence, string Summary);
+
+public sealed record MarchingArmyView(
+    int PlatoonId,
+    string AttackerFactionId,
+    string AttackerName,
+    string TargetTownId,
+    string TargetTownName,
+    float X,
+    float Z,
+    bool Arrived);
 
 public sealed record DialogueReadout(
     ulong StrategicTick,
@@ -124,8 +212,10 @@ public sealed record DialogueReadout(
     public static DialogueReadout FromState(StrategicWorldState state)
     {
         bool anyShortage = false;
-        foreach (var t in state.Towns.Values)
+        var towns = state.GetTownsSpan();
+        for (int i = 0; i < towns.Length; i++)
         {
+            var t = towns[i];
             if (!t.IsRazed && (t.HasShortage(CommodityCategory.Food) || t.HasShortage(CommodityCategory.Medical)))
             {
                 anyShortage = true;
@@ -134,8 +224,10 @@ public sealed record DialogueReadout(
         }
 
         double maxDesp = 0.0;
-        foreach (var f in state.Factions.Values)
+        var factions = state.GetFactionsSpan();
+        for (int i = 0; i < factions.Length; i++)
         {
+            var f = factions[i];
             if (!f.IsEradicated && f.DesperationIndex > maxDesp)
             {
                 maxDesp = f.DesperationIndex;
@@ -150,6 +242,10 @@ public sealed record TownSnapshotView(
     string TownId,
     string Name,
     string OwnerFactionId,
+    string OwnerName,
+    string OriginalCultureFactionId,
+    string OriginalCultureName,
+    bool IsCapital,
     float X,
     float Z,
     bool IsRazed,
@@ -174,9 +270,15 @@ public sealed record FactionSnapshotView(
     double Overextension,
     bool IsEradicated,
     string? OverlordFactionId,
+    string? OverlordName,
     bool IsFalseSubmission,
+    bool TaxReliefActive,
+    bool HostagesHeld,
+    bool GarrisonedByOverlord,
+    double TrustWithOverlord,
     string CrisisMeasures,
     int ActiveWars,
+    string ActiveWarNames,
     int VassalCount);
 
 public sealed record CaravanSnapshotView(

@@ -9,12 +9,19 @@ namespace LivingEcosystem;
 public sealed class LivingEcosystemUiPreferences
 {
     private volatile bool _enableMapMarkers = true;
+    private volatile bool _enableTerritoryOverlay = true;
     private volatile bool _postMajorEvents = true;
 
     public bool EnableMapMarkers
     {
         get => _enableMapMarkers;
         set => _enableMapMarkers = value;
+    }
+
+    public bool EnableTerritoryOverlay
+    {
+        get => _enableTerritoryOverlay;
+        set => _enableTerritoryOverlay = value;
     }
 
     public bool PostMajorEvents
@@ -36,6 +43,9 @@ public sealed class LivingEcosystemSettings
 
     [Setting("Enable geopolitical map markers")]
     public bool EnableMapMarkers { get; set; } = true;
+
+    [Setting("Show faction territory areas on map")]
+    public bool EnableTerritoryOverlay { get; set; } = true;
 
     [Setting("Post major world events to HUD")]
     public bool PostMajorEvents { get; set; } = true;
@@ -108,8 +118,19 @@ public sealed class LivingEcosystemSettings
         if (uiPrefs is not null)
         {
             uiPrefs.EnableMapMarkers = EnableMapMarkers;
+            uiPrefs.EnableTerritoryOverlay = EnableTerritoryOverlay;
             uiPrefs.PostMajorEvents = PostMajorEvents;
         }
+    }
+
+    public void SetTerritoryOverlay(bool enabled, ModSettingsGroup? group = null)
+    {
+        if (group is null)
+        {
+            EnableTerritoryOverlay = enabled;
+            return;
+        }
+        SetSettingIfPresent(group, nameof(EnableTerritoryOverlay), enabled);
     }
 
     /// <summary>

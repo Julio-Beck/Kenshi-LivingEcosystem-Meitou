@@ -33,6 +33,7 @@ public sealed class LivingEcosystemSystem :
 
     private readonly StrategicSimulationEngine _engine;
     private readonly EcosystemLogger _logger;
+    private readonly PhysicalCampaignBridge _physicalBridge;
     private readonly IReadOnlyDictionary<string, CommodityCategory> _itemCategoryLookup;
     private readonly IReadOnlyDictionary<string, (float X, float Z)> _liveTownCoordinates;
     private readonly Action<World, LivingEcosystemSystem>? _onWorldReady;
@@ -69,6 +70,7 @@ public sealed class LivingEcosystemSystem :
         Action<World, LivingEcosystemSystem>? onWorldReady = null)
     {
         _logger = logger;
+        _physicalBridge = new PhysicalCampaignBridge(logger);
         _itemCategoryLookup = itemCategoryLookup ?? new Dictionary<string, CommodityCategory>(StringComparer.Ordinal);
         _liveTownCoordinates = liveTownCoordinates ?? new Dictionary<string, (float X, float Z)>(StringComparer.Ordinal);
         _onWorldReady = onWorldReady;
@@ -86,6 +88,7 @@ public sealed class LivingEcosystemSystem :
         }
 
         int hydrated = HydrateLiveTownCoordinates();
+        _physicalBridge.InitializeFromWorld(world, _engine.State);
         MarkStateDirty();
         _onWorldReady?.Invoke(world, this);
 
@@ -115,6 +118,7 @@ public sealed class LivingEcosystemSystem :
                     {
                         _engine.StepStrategicTick();
                     }
+                    _physicalBridge.Tick(world, _engine.State);
                     stateChanged = true;
                     break;
 
@@ -199,11 +203,20 @@ public sealed class LivingEcosystemSystem :
     public void SlowWorld(World world)
     {
         _slowWorldCounter++;
-        if (_slowWorldCounter < _strategicTickInterval) return;
+        if (_slowWorldCounter >= _strategicTickInterval)
+        {
+            _slowWorldCounter = 0;
+            _engine.StepStrategicTick();
+            _physicalBridge.Tick(world, _engine.State);
+            MarkStateDirty();
+            return;
+        }
 
-        _slowWorldCounter = 0;
-        _engine.StepStrategicTick();
-        MarkStateDirty();
+        // Refresh physical marching army positions & arrivals every 60 SlowWorld ticks without stepping strategic sim
+        if ((_slowWorldCounter % 60) == 0 && _physicalBridge.Tick(world, _engine.State))
+        {
+            _snapshotDirty = true;
+        }
     }
 
     /// <summary>
@@ -284,7 +297,7 @@ public sealed class LivingEcosystemSystem :
     {
         if (_snapshotDirty || _cachedSnapshot is null)
         {
-            _cachedSnapshot = EcosystemSnapshot.FromEngine(_engine);
+            _cachedSnapshot = EcosystemSnapshot.FromEngine(_engine, _physicalBridge.BuildArmyViews(world));
             _snapshotDirty = false;
         }
         return _cachedSnapshot;
