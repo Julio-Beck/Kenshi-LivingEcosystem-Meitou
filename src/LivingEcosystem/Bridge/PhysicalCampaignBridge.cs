@@ -4,6 +4,7 @@ using LivingEcosystem.Core.Diagnostics;
 using LivingEcosystem.Core.Models;
 using LivingEcosystem.Snapshots;
 using Meitou.Data.Gameplay;
+using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
 using Meitou.Simulation.Factions;
 using Meitou.Simulation.Population;
@@ -13,8 +14,9 @@ namespace LivingEcosystem.Bridge;
 /// <summary>
 /// Layer 2 (World Bridge — Physical Campaigns & Town Sovereignty):
 /// Translates Layer 1 strategic wars and conquests into real physical NPC platoons marching
-/// along Kenshi's road network to assault enemy cities, and applies physical town version overrides
-/// when a city changes sovereignty.
+/// along Kenshi's road network to assault enemy cities, actively steers them in 3D when loaded
+/// (so teleporting to them or entering the city keeps them marching & fighting instead of returning home),
+/// and applies physical town version overrides when a city changes sovereignty.
 /// Strictly bounded (MaxActiveWarPlatoons = 6) for rock-solid FPS.
 /// </summary>
 public sealed class PhysicalCampaignBridge
@@ -22,7 +24,8 @@ public sealed class PhysicalCampaignBridge
     public const string ModId = "living_ecosystem";
     public const int MaxActiveWarPlatoons = 6;
     private const int DefaultWarPartySize = 10;
-    private const float ArrivalReleaseRadiusSq = 220f * 220f;
+    private const float ArrivalRadiusSq = 180f * 180f;
+    private const float EngageEnemyRadiusSq = 240f * 240f;
 
     private readonly EcosystemLogger _logger;
 
@@ -44,15 +47,16 @@ public sealed class PhysicalCampaignBridge
         public string AttackerName { get; init; } = string.Empty;
         public string TargetTownId { get; init; } = string.Empty;
         public string TargetTownName { get; init; } = string.Empty;
-        public float TargetX { get; init; }
-        public float TargetZ { get; init; }
-        public bool ReleasedForAssault { get; set; }
+        public Vector3 TargetPos { get; init; }
+        public bool ReachedCity { get; set; }
     }
 
     public PhysicalCampaignBridge(EcosystemLogger logger)
     {
         _logger = logger;
     }
+
+    public bool HasActiveArmies => _trackedArmies.Count > 0;
 
     public void InitializeFromWorld(World world, StrategicWorldState state)
     {
@@ -126,6 +130,10 @@ public sealed class PhysicalCampaignBridge
             if (!state.Towns.TryGetValue(tgtTownId, out var tgtTown)) continue;
             string atkName = state.Factions.TryGetValue(atkId, out var atkFac) ? atkFac.Name : atkId;
 
+            Vector3 targetPos = ResolveTownPosition3D(pop, tgtTown);
+            PopulationSystem.HoldPlatoon(world, p.Id, ModId, held: true);
+            PopulationSystem.SendPlatoon(world, p.Id, ModId, new Vector2(targetPos.X, targetPos.Z));
+
             _trackedArmies.Add(new TrackedArmy
             {
                 PlatoonId = p.Id,
@@ -134,9 +142,8 @@ public sealed class PhysicalCampaignBridge
                 AttackerName = atkName,
                 TargetTownId = tgtTownId,
                 TargetTownName = tgtTown.Name,
-                TargetX = tgtTown.X,
-                TargetZ = tgtTown.Z,
-                ReleasedForAssault = !p.Held
+                TargetPos = targetPos,
+                ReachedCity = false
             });
         }
 
@@ -153,11 +160,13 @@ public sealed class PhysicalCampaignBridge
     }
 
     /// <summary>
-    /// Called on SlowWorld (serial phase). Advances marching platoons, releases them to fight at city gates,
-    /// spawns new physical war parties for newly resolved battles, and applies town conquests.
-    /// Returns true if any visible army state changed (to trigger snapshot refresh).
+    /// Called on SlowWorld (serial phase).
+    /// - Off-screen platoons march via HoldPlatoon + SendPlatoon along Kenshi's road network.
+    /// - Loaded 3D platoons (e.g., when the player teleports to them or enters the city) are actively
+    ///   steered with MoveCusOrdered toward the enemy city and UnprovokedFocusedMeleeAttack against
+    ///   defending faction guards so they never turn back or wander home!
     /// </summary>
-    public bool Tick(World world, StrategicWorldState state)
+    public bool Tick(World world, StrategicWorldState state, bool processEvents)
     {
         if (!_indexed) return false;
         var pop = world.SystemOf<PopulationSystem>();
@@ -165,7 +174,7 @@ public sealed class PhysicalCampaignBridge
 
         bool changed = false;
 
-        // 1. Update existing tracked marching platoons (arrive -> release hold so native AI assaults!)
+        // 1. Steer existing tracked war platoons (both off-screen and loaded 3D!)
         for (int i = _trackedArmies.Count - 1; i >= 0; i--)
         {
             var army = _trackedArmies[i];
@@ -177,50 +186,133 @@ public sealed class PhysicalCampaignBridge
                 continue;
             }
 
-            if (!army.ReleasedForAssault)
+            // Determine current defending faction of the target town
+            int defenderFacIdx = -1;
+            if (state.Towns.TryGetValue(army.TargetTownId, out var targetTown))
             {
-                float dx = platoon.Position.X - army.TargetX;
-                float dz = platoon.Position.Y - army.TargetZ;
-                if (platoon.ModArrived || (dx * dx + dz * dz) <= ArrivalReleaseRadiusSq)
+                // If attacker already conquered this town, release the occupying garrison
+                if (string.Equals(targetTown.OwnerFactionId, army.AttackerFactionId, StringComparison.Ordinal))
                 {
                     PopulationSystem.HoldPlatoon(world, platoon.Id, ModId, held: false);
-                    army.ReleasedForAssault = true;
+                    _trackedArmies.RemoveAt(i);
                     changed = true;
+                    continue;
+                }
+                _factionToIndex.TryGetValue(targetTown.OwnerFactionId, out defenderFacIdx);
+            }
 
-                    if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+            float dx = platoon.Position.X - army.TargetPos.X;
+            float dz = platoon.Position.Y - army.TargetPos.Z;
+            bool nearCity = platoon.ModArrived || (dx * dx + dz * dz) <= ArrivalRadiusSq;
+            if (nearCity && !army.ReachedCity)
+            {
+                army.ReachedCity = true;
+                changed = true;
+                if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+                {
+                    _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Assault",
+                        $"{army.AttackerName} war party (platoon #{platoon.Id}) reached {army.TargetTownName}!");
+                }
+            }
+
+            if (platoon.State == PlatoonState.Loaded)
+            {
+                // Keep HoldPlatoon active so the roaming system never recalls them to their home town!
+                SteerLoadedWarSquad(world, platoon, army, defenderFacIdx);
+            }
+            else if (!platoon.Held || !platoon.ModGoal.HasValue)
+            {
+                // Off-screen: keep marching along roads toward target town
+                PopulationSystem.HoldPlatoon(world, platoon.Id, ModId, held: true);
+                PopulationSystem.SendPlatoon(world, platoon.Id, ModId, new Vector2(army.TargetPos.X, army.TargetPos.Z));
+            }
+        }
+
+        // 2. Process newly emitted Layer 1 War & Conquest events
+        if (processEvents)
+        {
+            var events = state.RecentEvents;
+            for (int i = 0; i < events.Count; i++)
+            {
+                var ev = events[i];
+                if (ev.Sequence <= _lastProcessedEventSeq) continue;
+                _lastProcessedEventSeq = ev.Sequence;
+
+                if (ev.Kind == EcosystemEventKind.BattleResolved)
+                {
+                    if (TryDispatchWarParty(world, pop, state, ev.PrimaryId, ev.SecondaryId))
                     {
-                        _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Assault",
-                            $"{army.AttackerName} war party (platoon #{platoon.Id}) reached {army.TargetTownName} and engaged!");
+                        changed = true;
+                    }
+                }
+                else if (ev.Kind == EcosystemEventKind.TownConquered)
+                {
+                    if (TryApplyPhysicalConquest(world, pop, state, ev.PrimaryId, ev.SecondaryId))
+                    {
+                        changed = true;
                     }
                 }
             }
         }
 
-        // 2. Process newly emitted Layer 1 War & Conquest events
-        var events = state.RecentEvents;
-        for (int i = 0; i < events.Count; i++)
-        {
-            var ev = events[i];
-            if (ev.Sequence <= _lastProcessedEventSeq) continue;
-            _lastProcessedEventSeq = ev.Sequence;
+        return changed || _trackedArmies.Count > 0;
+    }
 
-            if (ev.Kind == EcosystemEventKind.BattleResolved)
+    private static void SteerLoadedWarSquad(World world, Platoon platoon, TrackedArmy army, int defenderFacIdx)
+    {
+        if (platoon.SquadId < 0) return;
+        var squad = world.Squads.Find(platoon.SquadId);
+        if (squad is null || squad.Dead || squad.Members.Count == 0) return;
+
+        // Compute average live position of the loaded squad and check if any member is alive
+        Vector3 squadPos = squad.Position;
+        var chars = world.Characters;
+        var nextSpan = chars.Next;
+
+        // Find nearest living defender (or hostile) near the squad to attack!
+        CharacterId nearestEnemy = default;
+        float bestEnemyDistSq = EngageEnemyRadiusSq;
+        if (defenderFacIdx >= 0)
+        {
+            int hw = Math.Min(chars.HighWater, nextSpan.Length);
+            for (int s = 0; s < hw; s++)
             {
-                if (TryDispatchWarParty(world, pop, state, ev.PrimaryId, ev.SecondaryId))
+                var c = chars.Cold(s);
+                if (c is null || c.Faction != defenderFacIdx) continue;
+                var cid = chars.IdOf(s);
+                if (!chars.IsAlive(cid)) continue;
+
+                var ePos = nextSpan[s].Position;
+                float ex = ePos.X - squadPos.X;
+                float ez = ePos.Z - squadPos.Z;
+                float dSq = ex * ex + ez * ez;
+                if (dSq < bestEnemyDistSq)
                 {
-                    changed = true;
-                }
-            }
-            else if (ev.Kind == EcosystemEventKind.TownConquered)
-            {
-                if (TryApplyPhysicalConquest(world, pop, state, ev.PrimaryId, ev.SecondaryId))
-                {
-                    changed = true;
+                    bestEnemyDistSq = dSq;
+                    nearestEnemy = cid;
                 }
             }
         }
 
-        return changed || _trackedArmies.Count > 0;
+        bool hasEnemy = !nearestEnemy.Equals(default(CharacterId));
+
+        // Issue direct 3D combat or march orders to every living, non-fighting squad member
+        for (int m = 0; m < squad.Members.Count; m++)
+        {
+            var memberId = squad.Members[m];
+            if (!chars.IsAlive(memberId) || !chars.TryResolveNext(memberId, out int slot)) continue;
+            var cold = chars.Cold(slot);
+            if (cold is null || cold.InCombat) continue;
+
+            if (hasEnemy)
+            {
+                world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestEnemy, queued: false);
+            }
+            else
+            {
+                world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: army.TargetPos, queued: false);
+            }
+        }
     }
 
     public IReadOnlyList<MarchingArmyView> BuildArmyViews(World world)
@@ -234,15 +326,27 @@ public sealed class PhysicalCampaignBridge
             var p = world.Platoons.Find(army.PlatoonId);
             if (p is null || p.Dead) continue;
 
+            float x = p.Position.X;
+            float z = p.Position.Y;
+            if (p.State == PlatoonState.Loaded && p.SquadId >= 0)
+            {
+                var sq = world.Squads.Find(p.SquadId);
+                if (sq is not null && !sq.Dead)
+                {
+                    x = sq.Position.X;
+                    z = sq.Position.Z;
+                }
+            }
+
             views.Add(new MarchingArmyView(
                 p.Id,
                 army.AttackerFactionId,
                 army.AttackerName,
                 army.TargetTownId,
                 army.TargetTownName,
-                p.Position.X,
-                p.Position.Y,
-                army.ReleasedForAssault));
+                x,
+                z,
+                army.ReachedCity));
         }
         return views;
     }
@@ -273,7 +377,8 @@ public sealed class PhysicalCampaignBridge
 
         int homeSite = _townToSiteIndex.TryGetValue(originTown.TownId, out int s) ? s : -1;
         var originPos = new Vector2(originTown.X, originTown.Z);
-        var targetPos = new Vector2(targetTown.X, targetTown.Z);
+        var targetPos3D = ResolveTownPosition3D(pop, targetTown);
+        var targetPos2D = new Vector2(targetPos3D.X, targetPos3D.Z);
 
         try
         {
@@ -297,7 +402,7 @@ public sealed class PhysicalCampaignBridge
             }
 
             PopulationSystem.HoldPlatoon(world, platoonId, ModId, held: true);
-            PopulationSystem.SendPlatoon(world, platoonId, ModId, targetPos);
+            PopulationSystem.SendPlatoon(world, platoonId, ModId, targetPos2D);
 
             string atkName = state.Factions.TryGetValue(attackerId, out var atkFac) ? atkFac.Name : attackerId;
             _trackedArmies.Add(new TrackedArmy
@@ -308,9 +413,8 @@ public sealed class PhysicalCampaignBridge
                 AttackerName = atkName,
                 TargetTownId = targetTownId,
                 TargetTownName = targetTown.Name,
-                TargetX = targetTown.X,
-                TargetZ = targetTown.Z,
-                ReleasedForAssault = false
+                TargetPos = targetPos3D,
+                ReachedCity = false
             });
 
             if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
@@ -343,7 +447,6 @@ public sealed class PhysicalCampaignBridge
             var site = pop.Data.Sites[siteIdx];
             var winnerFac = pop.Data.Factions[winnerFacIdx];
 
-            // 1. Check if the vanilla TOWN record has a matching OverrideTown for the winning faction
             string? matchingOverrideId = null;
             var overrides = site.Record.OverrideTown;
             if (overrides is not null && overrides.Count > 0)
@@ -368,7 +471,6 @@ public sealed class PhysicalCampaignBridge
             bool switched = false;
             if (matchingOverrideId is not null)
             {
-                // ApplyTownVersion succeeds cleanly when the town's zone is unloaded
                 switched = pop.ApplyTownVersion(world, siteIdx, matchingOverrideId);
             }
 
@@ -378,8 +480,6 @@ public sealed class PhysicalCampaignBridge
                     $"Conquest of {site.Record.Name} by {winnerFac.Name}: Override={matchingOverrideId ?? "none"}, Applied={switched}");
             }
 
-            // 2. Also send a conquering garrison patrol to occupy the town physically
-            TryDispatchWarParty(world, pop, state, winnerFactionId, townId);
             return switched;
         }
         catch (Exception ex)
@@ -388,6 +488,16 @@ public sealed class PhysicalCampaignBridge
                 $"Failed applying physical conquest for {townId} -> {winnerFactionId}", ex);
             return false;
         }
+    }
+
+    private Vector3 ResolveTownPosition3D(PopulationSystem pop, TownState town)
+    {
+        if (_townToSiteIndex.TryGetValue(town.TownId, out int siteIdx) &&
+            siteIdx >= 0 && siteIdx < pop.Data.Sites.Count)
+        {
+            return pop.Data.Sites[siteIdx].Position;
+        }
+        return new Vector3(town.X, 0f, town.Z);
     }
 
     private static TownState? FindNearestOwnedTown(StrategicWorldState state, string factionId, float x, float z)

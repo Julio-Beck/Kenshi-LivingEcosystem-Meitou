@@ -118,7 +118,7 @@ public sealed class LivingEcosystemSystem :
                     {
                         _engine.StepStrategicTick();
                     }
-                    _physicalBridge.Tick(world, _engine.State);
+                    _physicalBridge.Tick(world, _engine.State, processEvents: true);
                     stateChanged = true;
                     break;
 
@@ -230,15 +230,18 @@ public sealed class LivingEcosystemSystem :
         {
             _slowWorldCounter = 0;
             _engine.StepStrategicTick();
-            _physicalBridge.Tick(world, _engine.State);
+            _physicalBridge.Tick(world, _engine.State, processEvents: true);
             MarkStateDirty();
             return;
         }
 
-        // Refresh physical marching army positions & arrivals every 60 SlowWorld ticks without stepping strategic sim
-        if ((_slowWorldCounter % 60) == 0 && _physicalBridge.Tick(world, _engine.State))
+        // Steer loaded 3D war squads & refresh army positions every 15 SlowWorld ticks when armies are active
+        if (_physicalBridge.HasActiveArmies && (_slowWorldCounter % 15) == 0)
         {
-            _snapshotDirty = true;
+            if (_physicalBridge.Tick(world, _engine.State, processEvents: false))
+            {
+                _snapshotDirty = true;
+            }
         }
     }
 
