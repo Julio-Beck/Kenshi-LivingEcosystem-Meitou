@@ -22,7 +22,8 @@ namespace LivingEcosystem.Bridge;
 public sealed class PhysicalCampaignBridge
 {
     public const string ModId = "living_ecosystem";
-    public const int MaxActiveWarPlatoons = 6;
+    public const int MaxActiveWarPlatoons = 8;
+    private const int MinWarPartySize = 10;
     private const int DefaultWarPartySize = 16;
     private const float ArrivalRadiusSq = 180f * 180f;
     private const float EngageEnemyRadiusSq = 240f * 240f;
@@ -259,8 +260,8 @@ public sealed class PhysicalCampaignBridge
 
             if (platoon.State == PlatoonState.Loaded)
             {
-                // Loaded in 3D: actively steer into combat and check real 3D defender count!
-                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits);
+                // Loaded in 3D: actively steer into combat, regroup/heal/carry allies after road battles, and check real 3D defenders!
+                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits, nearCity);
 
                 if (aliveAttackers == 0)
                 {
@@ -391,7 +392,8 @@ public sealed class PhysicalCampaignBridge
         Platoon platoon,
         TrackedArmy army,
         int defenderFacIdx,
-        FactionTraits attackerTraits)
+        FactionTraits attackerTraits,
+        bool nearCity)
     {
         if (platoon.SquadId < 0) return (0, 1);
         var squad = world.Squads.Find(platoon.SquadId);
@@ -451,14 +453,15 @@ public sealed class PhysicalCampaignBridge
 
         squad.PatrolPoint = new Vector2(moveTarget.X, moveTarget.Z);
 
-        // 3. Find nearest defender to fight/pursue AND count active defenders still holding the city:
+        // 3. Find nearest CONSCIOUS defender to fight AND count active defenders still holding the city:
         //    - Conscious standing defenders count.
         //    - Unconscious defenders count for up to 100 in-game seconds; past 100s they are disregarded!
-        //    - Fleeing defenders do NOT hold the city, and attackers can pursue/kill/imprison/enslave them!
+        //    - Fleeing defenders do NOT hold the city; near the city attackers may pursue/imprison/enslave them.
+        //    - On the open road (not nearCity), downed enemy bodies are IGNORED so victorious armies never stall!
         double simSeconds = world.Tick * (double)world.TickSeconds;
         CharacterId nearestCombatEnemy = default;
         float bestCombatDistSq = EngageEnemyRadiusSq;
-        CharacterId nearestFleeingOrDowned = default;
+        CharacterId nearestFleeingAtCity = default;
         float bestCaptureDistSq = EngageEnemyRadiusSq;
         int activeDefendersAtCity = 0;
         const float cityDefenseRadiusSq = 280f * 280f;
@@ -477,7 +480,7 @@ public sealed class PhysicalCampaignBridge
                     continue;
                 }
 
-                bool unconscious = c.Medical.Unconscious;
+                bool unconscious = c.Medical?.Unconscious == true;
                 bool fleeing = c.Fleeing;
 
                 bool unconsciousTimedOut = false;
@@ -501,7 +504,6 @@ public sealed class PhysicalCampaignBridge
                 float tdz = ePos.Z - army.TargetPos.Z;
                 bool insideCity = (tdx * tdx + tdz * tdz) <= cityDefenseRadiusSq;
 
-                // Counts as holding the city unless fleeing OR unconscious > 100 in-game seconds
                 if (insideCity && !fleeing && !unconsciousTimedOut)
                 {
                     activeDefendersAtCity++;
@@ -519,22 +521,39 @@ public sealed class PhysicalCampaignBridge
                         nearestCombatEnemy = cid;
                     }
                 }
-                else if (dSq < bestCaptureDistSq)
+                else if (nearCity && dSq < bestCaptureDistSq)
                 {
                     bestCaptureDistSq = dSq;
-                    nearestFleeingOrDowned = cid;
+                    nearestFleeingAtCity = cid;
                 }
             }
         }
 
+        // 4. Scan own squad for downed/unconscious allies needing First Aid or Pickup to carry along
+        CharacterId downedAlly = default;
+        for (int m = 0; m < squad.Members.Count; m++)
+        {
+            var mid = squad.Members[m];
+            if (!chars.IsAlive(mid) || !chars.TryResolveNext(mid, out int mSlot)) continue;
+            var mCold = chars.Cold(mSlot);
+            if (mCold?.Medical?.Unconscious == true)
+            {
+                downedAlly = mid;
+                break;
+            }
+        }
+
         bool hasCombatEnemy = !nearestCombatEnemy.Equals(default(CharacterId));
-        bool hasFleeingOrDowned = !nearestFleeingOrDowned.Equals(default(CharacterId));
+        bool hasFleeingAtCity = !nearestFleeingAtCity.Equals(default(CharacterId));
+        bool hasDownedAlly = !downedAlly.Equals(default(CharacterId));
         bool isSlaver = (attackerTraits & FactionTraits.Slaver) != 0;
         int aliveAttackers = 0;
         army.SteerTickCount++;
         bool periodicRefresh = (army.SteerTickCount % 4) == 1;
+        bool allyRescueAssigned = false;
+        bool allyHealAssigned = false;
 
-        // 4. Issue combat orders immediately, or pursue/enslave/cage fleeing defenders, or march smoothly
+        // 5. Priority: Fight conscious enemies -> Heal/Carry downed allies -> (at city only) Capture/Kill fleeing -> Resume March!
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -542,19 +561,28 @@ public sealed class PhysicalCampaignBridge
             aliveAttackers++;
 
             var cold = chars.Cold(slot);
-            if (cold is null || cold.InCombat) continue;
+            if (cold is null || cold.InCombat || cold.Medical?.Unconscious == true) continue;
 
             if (hasCombatEnemy)
             {
                 world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestCombatEnemy, queued: false);
             }
-            else if (hasFleeingOrDowned && periodicRefresh)
+            else if (hasDownedAlly && !allyHealAssigned && periodicRefresh)
             {
-                // Slaver factions try to enslave downed/fleeing defenders; others imprison or finish them off
+                allyHealAssigned = true;
+                world.GiveOrder(memberId, TaskType.FirstAidOrder, target: downedAlly, queued: false);
+            }
+            else if (hasDownedAlly && !allyRescueAssigned && periodicRefresh)
+            {
+                allyRescueAssigned = true;
+                world.GiveOrder(memberId, TaskType.Pickup, target: downedAlly, queued: false);
+            }
+            else if (nearCity && hasFleeingAtCity && periodicRefresh)
+            {
                 TaskType pursuitTask = isSlaver
                     ? TaskType.CaptureNewSlaves
                     : (m % 2 == 0 ? TaskType.FindCageAndPutIn : TaskType.UnprovokedFocusedMeleeAttack);
-                world.GiveOrder(memberId, pursuitTask, target: nearestFleeingOrDowned, queued: false);
+                world.GiveOrder(memberId, pursuitTask, target: nearestFleeingAtCity, queued: false);
             }
             else if (periodicRefresh)
             {
@@ -668,7 +696,46 @@ public sealed class PhysicalCampaignBridge
             if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
             {
                 _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Dispatched",
-                    $"Spawned physical {atkName} war party (platoon #{platoonId}, template={templateId}) at {originTown.Name} marching to {targetTown.Name}!");
+                    $"Spawned physical {atkName} war party (platoon #{platoonId}, size={platoon?.Size ?? 0}, template={templateId}) at {originTown.Name} marching to {targetTown.Name}!");
+            }
+
+            // Enforce minimum army size (>= 10 warriors): if the faction's template is small (e.g. 5 Shek warriors),
+            // spawn a second reinforcing platoon right beside it marching together to the same target!
+            if ((platoon?.Size ?? 0) < MinWarPartySize && _trackedArmies.Count < MaxActiveWarPlatoons)
+            {
+                int reinforceId = pop.SpawnPlatoon(
+                    world,
+                    factionIdx,
+                    templateId,
+                    homeSite,
+                    originPos,
+                    minRadius: 80f,
+                    maxRadius: 240f,
+                    money: 500,
+                    maxMembers: DefaultWarPartySize);
+
+                if (reinforceId >= 0)
+                {
+                    var rp = world.Platoons.Find(reinforceId);
+                    if (rp is not null)
+                    {
+                        rp.ModTags[ModId] = $"{tag}:r2";
+                    }
+                    PopulationSystem.HoldPlatoon(world, reinforceId, ModId, held: true);
+                    PopulationSystem.SendPlatoon(world, reinforceId, ModId, targetPos2D);
+                    _trackedArmies.Add(new TrackedArmy
+                    {
+                        PlatoonId = reinforceId,
+                        Tag = $"{tag}:r2",
+                        AttackerFactionId = attackerId,
+                        AttackerName = atkName,
+                        TargetTownId = targetTownId,
+                        TargetTownName = targetTown.Name,
+                        TargetPos = targetPos3D,
+                        MarchDistance = marchDist,
+                        ReachedCity = false
+                    });
+                }
             }
             return true;
         }
