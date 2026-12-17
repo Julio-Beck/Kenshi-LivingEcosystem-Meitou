@@ -72,7 +72,10 @@ public sealed class LivingEcosystemPanelUi
             "le_reveal_map_btn",
             "Reveal Map",
             isActive: _ => false,
-            onClick: ctx => ctx.Enqueue(new Commands.RevealAllTownsCommand { Tick = _context.Tick }),
+            onClick: _ =>
+            {
+                _context.Enqueue(new Commands.RevealAllTownsCommand { Tick = _context.Tick });
+            },
             tooltip: "Cheat: Reveal & explore all towns on the World Map so you can see all cities and territories.",
             order: 30);
 

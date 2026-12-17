@@ -192,22 +192,29 @@ public sealed class LivingEcosystemSystem :
                             $"Synced simulation settings (interval={_strategicTickInterval}, prices={_enableDynamicPrices})");
                     break;
 
-                case RevealAllTownsCommand reveal:
+                case RevealAllTownsCommand:
                     var pop = world.SystemOf<Meitou.Simulation.Population.PopulationSystem>();
-                    var playerFac = world.Players.SeatOf(reveal)?.Faction
-                        ?? (world.Players.Factions.Count > 0 ? world.Players.Factions[0] : null);
-                    if (pop is not null && playerFac is not null)
+                    if (pop is not null && world.Players.Factions.Count > 0)
                     {
                         int revealedCount = 0;
                         var sites = pop.Data.Sites;
-                        for (int s = 0; s < sites.Count; s++)
+                        var flags = Meitou.Simulation.Player.TownKnowledge.Discovered
+                            | Meitou.Simulation.Player.TownKnowledge.Explored
+                            | Meitou.Simulation.Player.TownKnowledge.Recent;
+
+                        for (int pf = 0; pf < world.Players.Factions.Count; pf++)
                         {
-                            var site = sites[s];
-                            if (playerFac.Know(site.Index, Meitou.Simulation.Player.TownKnowledge.Discovered | Meitou.Simulation.Player.TownKnowledge.Explored))
+                            var playerFac = world.Players.Factions[pf];
+                            for (int s = 0; s < sites.Count; s++)
                             {
-                                revealedCount++;
+                                if (playerFac.Know(sites[s].Index, flags) && pf == 0)
+                                {
+                                    revealedCount++;
+                                }
                             }
                         }
+
+                        stateChanged = true;
                         world.Post($"[LivingEcosystem] Revealed {revealedCount} towns on the World Map (Total sites={sites.Count}).");
                         if (_logger.IsEnabled(LogSegment.Commands, LogLevel.Info))
                             _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "RevealAllTowns",
