@@ -52,6 +52,7 @@ public sealed class PhysicalCampaignBridge
         public double MarchDistance { get; init; }
         public bool ReachedCity { get; set; }
         public int AssaultChecksIn3D { get; set; }
+        public int SteerTickCount { get; set; }
     }
 
     public PhysicalCampaignBridge(EcosystemLogger logger)
@@ -385,11 +386,40 @@ public sealed class PhysicalCampaignBridge
             return (0, 1);
         }
 
-        // Compute intermediate navmesh waypoint if target city is far away (> 700 units)
-        // so loaded 3D characters always march cleanly along loaded terrain instead of failing 30,000-unit paths!
+        // 1. Align native squad AI home/patrol with the assault target so native AI NEVER pulls them back home (fixes forward-back loop!)
+        var target2D = new Vector2(army.TargetPos.X, army.TargetPos.Z);
+        squad.HomeCentre = target2D;
+        platoon.GoingHome = false;
+
+        // 2. Follow Kenshi's road network from Platoon.Route if available (avoids walking straight into mountains/cliffs!)
         Vector3 moveTarget = army.TargetPos;
-        float toTargetX = army.TargetPos.X - squadPos.X;
-        float toTargetZ = army.TargetPos.Z - squadPos.Z;
+        if (platoon.Route is { Count: > 0 })
+        {
+            while (platoon.RouteStep < platoon.Route.Count - 1)
+            {
+                var wp = platoon.Route[platoon.RouteStep];
+                float wx = wp.X - squadPos.X;
+                float wz = wp.Y - squadPos.Z;
+                if ((wx * wx + wz * wz) <= 180f * 180f)
+                {
+                    platoon.RouteStep++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (platoon.RouteStep >= 0 && platoon.RouteStep < platoon.Route.Count)
+            {
+                var wp = platoon.Route[platoon.RouteStep];
+                moveTarget = new Vector3(wp.X, squadPos.Y, wp.Y);
+            }
+        }
+
+        // Clamp single-step distance to local loaded navmesh so pathfinding never fails across unloaded zones
+        float toTargetX = moveTarget.X - squadPos.X;
+        float toTargetZ = moveTarget.Z - squadPos.Z;
         float distSq = toTargetX * toTargetX + toTargetZ * toTargetZ;
         if (distSq > (LocalWaypointStep + 150f) * (LocalWaypointStep + 150f))
         {
@@ -400,7 +430,9 @@ public sealed class PhysicalCampaignBridge
                 squadPos.Z + toTargetZ * invDist);
         }
 
-        // Find nearest living defender near the squad AND count living defenders holding the city
+        squad.PatrolPoint = new Vector2(moveTarget.X, moveTarget.Z);
+
+        // 3. Find nearest living defender near the squad AND count living defenders holding the city
         CharacterId nearestEnemy = default;
         float bestEnemyDistSq = EngageEnemyRadiusSq;
         int aliveDefendersAtCity = 0;
@@ -438,8 +470,10 @@ public sealed class PhysicalCampaignBridge
 
         bool hasEnemy = !nearestEnemy.Equals(default(CharacterId));
         int aliveAttackers = 0;
+        army.SteerTickCount++;
+        bool periodicRefresh = (army.SteerTickCount % 4) == 1; // Every ~60 SlowWorld ticks instead of spamming every 15
 
-        // Keep squad marching together toward the waypoint, or charge the nearest defender together
+        // 4. Issue combat orders immediately when enemies are in range, or march orders smoothly without interrupting active walks
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -453,7 +487,7 @@ public sealed class PhysicalCampaignBridge
             {
                 world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestEnemy, queued: false);
             }
-            else
+            else if (periodicRefresh)
             {
                 world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: moveTarget, queued: false);
             }
