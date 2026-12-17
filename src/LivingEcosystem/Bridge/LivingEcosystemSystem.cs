@@ -75,6 +75,7 @@ public sealed class LivingEcosystemSystem :
         _liveTownCoordinates = liveTownCoordinates ?? new Dictionary<string, (float X, float Z)>(StringComparer.Ordinal);
         _onWorldReady = onWorldReady;
         _engine = new StrategicSimulationEngine(logger: logger);
+        _engine.War.RequirePhysicalArrivalForConquest = true;
         _strategicTickInterval = Math.Max(1, initialSettings.StrategicTickInterval);
         _enableDynamicPrices = initialSettings.EnableDynamicPrices;
         MarkStateDirty();

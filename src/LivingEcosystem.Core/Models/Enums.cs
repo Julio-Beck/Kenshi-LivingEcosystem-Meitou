@@ -75,5 +75,6 @@ public enum EcosystemEventKind : byte
     CoordinatedCoup = 15,
     FactionsUnified = 16,
     GovernanceFragmentation = 17,
-    ContainmentCoalition = 18
+    ContainmentCoalition = 18,
+    CampaignDispatched = 19
 }

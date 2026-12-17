@@ -14,6 +14,14 @@ public sealed class WarEngine
     private readonly List<FactionState> _scratchBandits = new(8);
     private readonly List<FactionState> _scratchCoalition = new(8);
 
+    /// <summary>
+    /// When true (live MeitouClient world), WarEngine never deals remote off-screen damage or flips towns magically;
+    /// instead it dispatches CampaignDispatched orders so PhysicalCampaignBridge spawns real marching armies,
+    /// and battles/conquests only resolve once a real army physically reaches the target city and defeats its defenders.
+    /// Defaults to false for headless deterministic unit tests.
+    /// </summary>
+    public bool RequirePhysicalArrivalForConquest { get; set; }
+
     public void Tick(StrategicWorldState state, EcosystemLogger? logger = null)
     {
         DecayRegionalBanditry(state);
@@ -90,12 +98,15 @@ public sealed class WarEngine
         }
     }
 
-    private static void ResolveOffScreenCampaigns(StrategicWorldState state, EcosystemLogger? logger)
+    private void ResolveOffScreenCampaigns(StrategicWorldState state, EcosystemLogger? logger)
     {
         var towns = state.GetTownsSpan();
-        for (int i = 0; i < towns.Length; i++)
+        if (!RequirePhysicalArrivalForConquest)
         {
-            towns[i].IsUnderSiege = false;
+            for (int i = 0; i < towns.Length; i++)
+            {
+                towns[i].IsUnderSiege = false;
+            }
         }
 
         ulong battleCounter = 0;
@@ -137,7 +148,21 @@ public sealed class WarEngine
             if (targetTown is null) continue;
             if (!state.Factions.TryGetValue(targetTown.OwnerFactionId, out var defender)) continue;
 
-            ResolveTownBattle(state, attacker, defender, targetTown, Math.Sqrt(bestDistanceSq), ++battleCounter, preferRaze: false, logger: logger);
+            if (RequirePhysicalArrivalForConquest)
+            {
+                // Live world mode: pay expedition mobilization cost and dispatch a real marching army!
+                // Zero remote garrison damage — the battle/conquest only happens if the physical army reaches the city.
+                attacker.Supplies = Math.Max(0.0, attacker.Supplies - 12.0);
+                attacker.Cats = Math.Max(0, attacker.Cats - 300);
+                string dispatchMsg = $"{attacker.Name} mobilized a war party marching toward {targetTown.Name} ({defender.Name})!";
+                state.EmitEvent(EcosystemEventKind.CampaignDispatched, attacker.FactionId, targetTown.TownId, dispatchMsg);
+                logger?.Info(state.StrategicTick, LogSegment.War, "DispatchCampaign", dispatchMsg,
+                    $"Distance={Math.Sqrt(bestDistanceSq):F0}, AtkSup={attacker.Supplies:F0}");
+            }
+            else
+            {
+                ResolveTownBattle(state, attacker, defender, targetTown, Math.Sqrt(bestDistanceSq), ++battleCounter, preferRaze: false, logger: logger);
+            }
         }
     }
 

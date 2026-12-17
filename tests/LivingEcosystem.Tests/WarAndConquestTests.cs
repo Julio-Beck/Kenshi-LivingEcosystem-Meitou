@@ -62,4 +62,27 @@ public sealed class WarAndConquestTests
         Assert.DoesNotContain("traders_guild", aggressor.ActiveWars);
         Assert.DoesNotContain("dust_bandits", aggressor.ActiveWars);
     }
+
+    [Fact]
+    public void PhysicalArrivalGating_PreventsRemoteConquestAndDispatchesCampaigns()
+    {
+        var engine = new StrategicSimulationEngine(KenshiPresetFactory.CreateDefaultWorld());
+        engine.War.RequirePhysicalArrivalForConquest = true;
+
+        var squin = engine.State.Towns["squin"];
+        string initialOwner = squin.OwnerFactionId;
+        int initialGarrison = squin.GarrisonStrength;
+
+        for (int i = 0; i < 20; i++)
+        {
+            engine.StepStrategicTick();
+        }
+
+        // Without a physical army actually arriving and defeating defenders, Squin must NOT be conquered or remotely damaged!
+        Assert.Equal(initialOwner, squin.OwnerFactionId);
+        Assert.True(squin.GarrisonStrength >= initialGarrison);
+        Assert.Contains(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.CampaignDispatched);
+        Assert.DoesNotContain(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.BattleResolved);
+        Assert.DoesNotContain(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.TownConquered);
+    }
 }
