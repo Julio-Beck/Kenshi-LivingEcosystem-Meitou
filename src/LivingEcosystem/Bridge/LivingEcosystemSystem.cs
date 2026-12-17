@@ -101,12 +101,12 @@ public sealed class LivingEcosystemSystem :
         }
     }
 
-    public void Inputs(World world, ReadOnlySpan<SimCommand> commands)
+    public void Inputs(World world, IReadOnlyList<SimCommand> commands)
     {
-        if (commands.IsEmpty) return;
+        if (commands.Count == 0) return;
 
         bool stateChanged = false;
-        for (int i = 0; i < commands.Length; i++)
+        for (int i = 0; i < commands.Count; i++)
         {
             var cmd = commands[i];
             switch (cmd)
