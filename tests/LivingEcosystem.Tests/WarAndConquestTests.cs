@@ -85,4 +85,31 @@ public sealed class WarAndConquestTests
         Assert.DoesNotContain(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.BattleResolved);
         Assert.DoesNotContain(engine.State.RecentEvents, e => e.Kind == EcosystemEventKind.TownConquered);
     }
+
+    [Fact]
+    public void FiniteArmyMobilization_DebitsManpowerAndRespectsGarrisonReserves_NoSuicideAttacks()
+    {
+        var engine = new StrategicSimulationEngine(KenshiPresetFactory.CreateDefaultWorld());
+        engine.War.RequirePhysicalArrivalForConquest = true;
+
+        // 1. Weak faction with 0 manpower and frontline at 50% reserve must NOT launch a suicide attack!
+        var flotsam = engine.State.Factions["flotsam_ninjas"];
+        flotsam.Manpower = 0;
+        var flotsamTown = engine.State.Towns["flotsam_village"];
+        int reserve = WarEngine.GetMandatoryGarrisonReserve(flotsamTown, isFrontline: true);
+        flotsamTown.GarrisonStrength = reserve;
+
+        int hnManpowerBefore = engine.State.Factions["holy_nation"].Manpower;
+        engine.StepStrategicTick();
+
+        // Flotsam must NOT have launched a suicide expedition or dropped below mandatory reserve
+        Assert.DoesNotContain(engine.State.RecentEvents, e =>
+            e.Kind == EcosystemEventKind.CampaignDispatched && e.PrimaryId == "flotsam_ninjas");
+        Assert.True(flotsamTown.GarrisonStrength >= reserve);
+
+        // 2. Strong faction (Holy Nation) dispatches a calculated army and actually debits finite Manpower!
+        Assert.Contains(engine.State.RecentEvents, e =>
+            e.Kind == EcosystemEventKind.CampaignDispatched && e.PrimaryId == "holy_nation" && e.Summary.Contains("[Size="));
+        Assert.True(engine.State.Factions["holy_nation"].Manpower < hnManpowerBefore);
+    }
 }

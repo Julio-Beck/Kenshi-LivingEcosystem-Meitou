@@ -281,8 +281,8 @@ public sealed class LivingEcosystemSystem :
             return;
         }
 
-        // Steer loaded 3D war squads & refresh army positions every 15 SlowWorld ticks when armies are active
-        if (_physicalBridge.HasActiveArmies && (_slowWorldCounter % 15) == 0)
+        // Steer loaded 3D war squads & refresh army positions every 30 SlowWorld ticks when armies are active (FPS-friendly)
+        if (_physicalBridge.HasActiveArmies && (_slowWorldCounter % 30) == 0)
         {
             if (_physicalBridge.Tick(world, _engine.State, processEvents: false))
             {

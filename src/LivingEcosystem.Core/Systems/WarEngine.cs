@@ -150,20 +150,178 @@ public sealed class WarEngine
 
             if (RequirePhysicalArrivalForConquest)
             {
-                // Live world mode: pay expedition mobilization cost and dispatch a real marching army!
-                // Zero remote garrison damage — the battle/conquest only happens if the physical army reaches the city.
-                attacker.Supplies = Math.Max(0.0, attacker.Supplies - 12.0);
-                attacker.Cats = Math.Max(0, attacker.Cats - 300);
-                string dispatchMsg = $"{attacker.Name} mobilized a war party marching toward {targetTown.Name} ({defender.Name})!";
+                // Live world mode: calculate required invasion force based on defender garrison & unit quality,
+                // verify finite available troops without leaving any town below its defense reserve,
+                // and NEVER launch suicide attacks (reinforce frontline from interior instead!).
+                int needed = ComputeRequiredInvasionForce(attacker, targetTown);
+                int minViable = (int)Math.Ceiling(needed * 0.70);
+                var launchTown = FindNearestOwnedTown(state, attacker.FactionId, targetTown.X, targetTown.Z);
+                if (launchTown is null) continue;
+
+                int available = ComputeAvailableExpeditionForce(state, attacker, launchTown.TownId);
+                double supplyNeeded = needed * 1.2;
+                long catNeeded = needed * 25L;
+
+                if (available < minViable || attacker.Supplies < supplyNeeded || attacker.Cats < catNeeded)
+                {
+                    // Not strong enough to attack without leaving cities undefended -> pull reinforcements from interior!
+                    ReinforceFrontlineFromInterior(state, attacker, launchTown, logger);
+                    continue;
+                }
+
+                int dispatchedSize = Math.Min(needed, available);
+                CommitExpeditionForce(state, attacker, launchTown.TownId, dispatchedSize);
+                attacker.Supplies = Math.Max(0.0, attacker.Supplies - dispatchedSize * 1.2);
+                attacker.Cats = Math.Max(0, attacker.Cats - dispatchedSize * 25L);
+
+                string dispatchMsg = $"{attacker.Name} mobilized {dispatchedSize} soldiers from {launchTown.Name} toward {targetTown.Name} ({defender.Name}) [Size={dispatchedSize}]!";
                 state.EmitEvent(EcosystemEventKind.CampaignDispatched, attacker.FactionId, targetTown.TownId, dispatchMsg);
                 logger?.Info(state.StrategicTick, LogSegment.War, "DispatchCampaign", dispatchMsg,
-                    $"Distance={Math.Sqrt(bestDistanceSq):F0}, AtkSup={attacker.Supplies:F0}");
+                    $"Size={dispatchedSize}/{needed}, Distance={Math.Sqrt(bestDistanceSq):F0}, RemMP={attacker.Manpower}");
             }
             else
             {
                 ResolveTownBattle(state, attacker, defender, targetTown, Math.Sqrt(bestDistanceSq), ++battleCounter, preferRaze: false, logger: logger);
             }
         }
+    }
+
+    public static int ComputeRequiredInvasionForce(FactionState attacker, TownState targetTown)
+    {
+        double fortificationMult = targetTown.GarrisonStrength > 20 ? 1.20 : 1.0;
+        double targetDefense = targetTown.GarrisonStrength * (0.60 + targetTown.GarrisonQuality / 100.0) * fortificationMult;
+
+        double unitQuality = 1.0;
+        if (attacker.HasTrait(FactionTraits.Honorable)) unitQuality = 1.45;       // Shek elite warriors
+        else if (attacker.HasTrait(FactionTraits.Scientific)) unitQuality = 1.30; // Tech Hunters
+        else if (attacker.HasTrait(FactionTraits.Fanatic)) unitQuality = 1.15;    // Holy Nation Paladins
+        else if (attacker.HasTrait(FactionTraits.Slaver) || attacker.HasTrait(FactionTraits.Mercantile)) unitQuality = 1.10; // UC Samurai
+        else if (attacker.HasTrait(FactionTraits.MinorBandit) || attacker.HasTrait(FactionTraits.Criminal)) unitQuality = 0.90;
+
+        unitQuality += attacker.TechLevel * 0.05;
+        int rawNeeded = (int)Math.Ceiling((targetDefense / unitQuality) * 1.10);
+        // Bounded to 10..32 to keep GPU/FPS smooth while still forming realistic multi-platoon armies
+        return Math.Clamp(rawNeeded, 10, 32);
+    }
+
+    public static int GetMandatoryGarrisonReserve(TownState town, bool isFrontline)
+    {
+        double ratio = (isFrontline || town.IsUnderSiege || town.Unrest >= 40.0) ? 0.50 : 0.30;
+        return Math.Min(town.GarrisonMax, Math.Max(8, (int)Math.Ceiling(town.GarrisonMax * ratio)));
+    }
+
+    public static int ComputeAvailableExpeditionForce(StrategicWorldState state, FactionState faction, string frontlineTownId)
+    {
+        int total = Math.Max(0, faction.Manpower);
+        var towns = state.GetTownsSpan();
+        for (int i = 0; i < towns.Length; i++)
+        {
+            var t = towns[i];
+            if (t.IsRazed || !string.Equals(t.OwnerFactionId, faction.FactionId, StringComparison.Ordinal)) continue;
+            bool isFront = string.Equals(t.TownId, frontlineTownId, StringComparison.Ordinal);
+            int reserve = GetMandatoryGarrisonReserve(t, isFront);
+            total += Math.Max(0, t.GarrisonStrength - reserve);
+        }
+        return total;
+    }
+
+    private static void CommitExpeditionForce(StrategicWorldState state, FactionState faction, string frontlineTownId, int count)
+    {
+        int remaining = count;
+
+        // 1. Draw from faction reserve manpower first
+        int fromManpower = Math.Min(remaining, Math.Max(0, faction.Manpower));
+        faction.Manpower -= fromManpower;
+        remaining -= fromManpower;
+        if (remaining <= 0) return;
+
+        var towns = state.GetTownsSpan();
+
+        // 2. Draw surplus garrison from safe interior towns next (keeps frontline fortified!)
+        for (int i = 0; i < towns.Length && remaining > 0; i++)
+        {
+            var t = towns[i];
+            if (t.IsRazed || !string.Equals(t.OwnerFactionId, faction.FactionId, StringComparison.Ordinal)) continue;
+            if (string.Equals(t.TownId, frontlineTownId, StringComparison.Ordinal)) continue;
+
+            int reserve = GetMandatoryGarrisonReserve(t, isFrontline: false);
+            int surplus = Math.Max(0, t.GarrisonStrength - reserve);
+            int take = Math.Min(remaining, surplus);
+            t.GarrisonStrength -= take;
+            remaining -= take;
+        }
+
+        // 3. Draw remaining surplus from frontline town (never dropping below 50% defense reserve)
+        for (int i = 0; i < towns.Length && remaining > 0; i++)
+        {
+            var t = towns[i];
+            if (t.IsRazed || !string.Equals(t.TownId, frontlineTownId, StringComparison.Ordinal)) continue;
+
+            int reserve = GetMandatoryGarrisonReserve(t, isFrontline: true);
+            int surplus = Math.Max(0, t.GarrisonStrength - reserve);
+            int take = Math.Min(remaining, surplus);
+            t.GarrisonStrength -= take;
+            remaining -= take;
+        }
+    }
+
+    private static void ReinforceFrontlineFromInterior(
+        StrategicWorldState state,
+        FactionState faction,
+        TownState frontlineTown,
+        EcosystemLogger? logger)
+    {
+        if (frontlineTown.GarrisonStrength >= frontlineTown.GarrisonMax) return;
+
+        var towns = state.GetTownsSpan();
+        int needed = frontlineTown.GarrisonMax - frontlineTown.GarrisonStrength;
+        int transferred = 0;
+
+        for (int i = 0; i < towns.Length && needed > 0; i++)
+        {
+            var donor = towns[i];
+            if (donor.IsRazed || donor.IsUnderSiege) continue;
+            if (!string.Equals(donor.OwnerFactionId, faction.FactionId, StringComparison.Ordinal)) continue;
+            if (string.Equals(donor.TownId, frontlineTown.TownId, StringComparison.Ordinal)) continue;
+
+            int reserve = GetMandatoryGarrisonReserve(donor, isFrontline: false);
+            int surplus = Math.Max(0, donor.GarrisonStrength - reserve);
+            if (surplus <= 0) continue;
+
+            int move = Math.Min(Math.Min(surplus, needed), 10);
+            donor.GarrisonStrength -= move;
+            frontlineTown.GarrisonStrength += move;
+            needed -= move;
+            transferred += move;
+        }
+
+        if (transferred > 0 && logger is not null && logger.IsEnabled(LogSegment.War, LogLevel.Info))
+        {
+            logger.Info(state.StrategicTick, LogSegment.War, "InteriorReinforcement",
+                $"{faction.Name} reinforced frontline {frontlineTown.Name} with +{transferred} troops from interior garrisons",
+                $"NewGarrison={frontlineTown.GarrisonStrength}/{frontlineTown.GarrisonMax}");
+        }
+    }
+
+    private static TownState? FindNearestOwnedTown(StrategicWorldState state, string factionId, float x, float z)
+    {
+        var towns = state.GetTownsSpan();
+        TownState? best = null;
+        double bestDistSq = double.MaxValue;
+        for (int i = 0; i < towns.Length; i++)
+        {
+            var t = towns[i];
+            if (t.IsRazed || !string.Equals(t.OwnerFactionId, factionId, StringComparison.Ordinal)) continue;
+            double dx = t.X - x;
+            double dz = t.Z - z;
+            double d2 = dx * dx + dz * dz;
+            if (d2 < bestDistSq)
+            {
+                bestDistSq = d2;
+                best = t;
+            }
+        }
+        return best;
     }
 
     public static void ResolveTownBattle(

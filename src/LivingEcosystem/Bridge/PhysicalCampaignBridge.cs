@@ -22,9 +22,9 @@ namespace LivingEcosystem.Bridge;
 public sealed class PhysicalCampaignBridge
 {
     public const string ModId = "living_ecosystem";
-    public const int MaxActiveWarPlatoons = 8;
-    private const int MinWarPartySize = 10;
-    private const int DefaultWarPartySize = 16;
+    public const int MaxActiveWarPlatoons = 6;
+    private const int MaxSoldiersPerPlatoon = 16;
+    private const int MaxPlatoonsPerExpedition = 2;
     private const float ArrivalRadiusSq = 180f * 180f;
     private const float EngageEnemyRadiusSq = 240f * 240f;
     private const float LocalWaypointStep = 550f;
@@ -51,6 +51,7 @@ public sealed class PhysicalCampaignBridge
         public string AttackerName { get; init; } = string.Empty;
         public string TargetTownId { get; init; } = string.Empty;
         public string TargetTownName { get; init; } = string.Empty;
+        public Vector3 OriginPos { get; init; }
         public Vector3 TargetPos { get; init; }
         public double MarchDistance { get; init; }
         public bool ReachedCity { get; set; }
@@ -329,7 +330,7 @@ public sealed class PhysicalCampaignBridge
 
                 if (ev.Kind == EcosystemEventKind.CampaignDispatched)
                 {
-                    if (TryDispatchWarParty(world, pop, state, ev.PrimaryId, ev.SecondaryId))
+                    if (TryDispatchWarParty(world, pop, state, ev.PrimaryId, ev.SecondaryId, ev.Summary))
                     {
                         changed = true;
                     }
@@ -521,7 +522,7 @@ public sealed class PhysicalCampaignBridge
                         nearestCombatEnemy = cid;
                     }
                 }
-                else if (nearCity && dSq < bestCaptureDistSq)
+                else if (dSq < bestCaptureDistSq)
                 {
                     bestCaptureDistSq = dSq;
                     nearestFleeingAtCity = cid;
@@ -531,6 +532,7 @@ public sealed class PhysicalCampaignBridge
 
         // 4. Scan own squad for downed/unconscious allies needing First Aid or Pickup to carry along
         CharacterId downedAlly = default;
+        int healthyAttackers = 0;
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var mid = squad.Members[m];
@@ -538,22 +540,32 @@ public sealed class PhysicalCampaignBridge
             var mCold = chars.Cold(mSlot);
             if (mCold?.Medical?.Unconscious == true)
             {
-                downedAlly = mid;
-                break;
+                if (downedAlly.Equals(default(CharacterId))) downedAlly = mid;
+            }
+            else
+            {
+                healthyAttackers++;
             }
         }
 
         bool hasCombatEnemy = !nearestCombatEnemy.Equals(default(CharacterId));
-        bool hasFleeingAtCity = !nearestFleeingAtCity.Equals(default(CharacterId));
+        bool hasDownedOrFleeingEnemy = !nearestFleeingAtCity.Equals(default(CharacterId));
         bool hasDownedAlly = !downedAlly.Equals(default(CharacterId));
         bool isSlaver = (attackerTraits & FactionTraits.Slaver) != 0;
+        bool isFanatic = (attackerTraits & FactionTraits.Fanatic) != 0;
         int aliveAttackers = 0;
         army.SteerTickCount++;
-        bool periodicRefresh = (army.SteerTickCount % 4) == 1;
+        bool periodicRefresh = (army.SteerTickCount % 3) == 1;
         bool allyRescueAssigned = false;
         bool allyHealAssigned = false;
+        int prisonerEscortAssigned = 0;
+        const int maxEscortOrExecutionGuards = 2;
 
-        // 5. Priority: Fight conscious enemies -> Heal/Carry downed allies -> (at city only) Capture/Kill fleeing -> Resume March!
+        // 5. Priority:
+        //    - Fight conscious enemies together
+        //    - Heal/carry downed allies
+        //    - Max 2 guards handle downed/fleeing enemies (Slaver/Fanatic -> shackle/enslave & escort back; others -> execute)
+        //    - Main body of the army ALWAYS resumes marching toward the target city (never stalls!)
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -577,12 +589,25 @@ public sealed class PhysicalCampaignBridge
                 allyRescueAssigned = true;
                 world.GiveOrder(memberId, TaskType.Pickup, target: downedAlly, queued: false);
             }
-            else if (nearCity && hasFleeingAtCity && periodicRefresh)
+            else if (hasDownedOrFleeingEnemy && prisonerEscortAssigned < maxEscortOrExecutionGuards && periodicRefresh && (nearCity || healthyAttackers >= 6))
             {
-                TaskType pursuitTask = isSlaver
-                    ? TaskType.CaptureNewSlaves
-                    : (m % 2 == 0 ? TaskType.FindCageAndPutIn : TaskType.UnprovokedFocusedMeleeAttack);
-                world.GiveOrder(memberId, pursuitTask, target: nearestFleeingAtCity, queued: false);
+                prisonerEscortAssigned++;
+                if (isSlaver)
+                {
+                    // Shackle/enslave downed enemies on the spot and deliver them back to allied territory
+                    world.GiveOrder(memberId, TaskType.CaptureNewSlaves, target: nearestFleeingAtCity, queued: false);
+                }
+                else if (isFanatic)
+                {
+                    // Holy Nation captures/imprisons heretics or executes them
+                    TaskType task = nearCity ? TaskType.FindCageAndPutIn : TaskType.CaptureNewSlaves;
+                    world.GiveOrder(memberId, task, target: nearestFleeingAtCity, queued: false);
+                }
+                else
+                {
+                    // Non-slaver factions execute downed enemies cleanly while the rest of the army marches on
+                    world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestFleeingAtCity, queued: false);
+                }
             }
             else if (periodicRefresh)
             {
@@ -630,7 +655,8 @@ public sealed class PhysicalCampaignBridge
         PopulationSystem pop,
         StrategicWorldState state,
         string attackerId,
-        string targetTownId)
+        string targetTownId,
+        string dispatchSummary = "")
     {
         if (_trackedArmies.Count >= MaxActiveWarPlatoons) return false;
         if (!_factionToIndex.TryGetValue(attackerId, out int factionIdx)) return false;
@@ -638,113 +664,104 @@ public sealed class PhysicalCampaignBridge
         if (!state.Towns.TryGetValue(targetTownId, out var targetTown)) return false;
 
         // Avoid duplicating an army already marching from the same attacker to the same town
-        string tag = $"war:{attackerId}:{targetTownId}";
+        string baseTag = $"war:{attackerId}:{targetTownId}";
         for (int i = 0; i < _trackedArmies.Count; i++)
         {
-            if (string.Equals(_trackedArmies[i].Tag, tag, StringComparison.Ordinal))
+            if (_trackedArmies[i].Tag.StartsWith(baseTag, StringComparison.Ordinal))
                 return false;
         }
 
-        // Find attacker's nearest intact town to launch from
         var originTown = FindNearestOwnedTown(state, attackerId, targetTown.X, targetTown.Z);
         if (originTown is null) return false;
 
+        int requestedSoldiers = ParseDispatchedSize(dispatchSummary, fallback: 14);
         int homeSite = _townToSiteIndex.TryGetValue(originTown.TownId, out int s) ? s : -1;
-        var originPos = new Vector2(originTown.X, originTown.Z);
+        var originPos3D = ResolveTownPosition3D(pop, originTown);
+        var originPos2D = new Vector2(originPos3D.X, originPos3D.Z);
         var targetPos3D = ResolveTownPosition3D(pop, targetTown);
         var targetPos2D = new Vector2(targetPos3D.X, targetPos3D.Z);
+        double marchDist = Vector2.Distance(originPos2D, targetPos2D);
+        string atkName = state.Factions.TryGetValue(attackerId, out var atkFac) ? atkFac.Name : attackerId;
+
+        int spawnedTotal = 0;
+        int platoonWave = 0;
 
         try
         {
-            int platoonId = pop.SpawnPlatoon(
-                world,
-                factionIdx,
-                templateId,
-                homeSite,
-                originPos,
-                minRadius: 80f,
-                maxRadius: 240f,
-                money: 500,
-                maxMembers: DefaultWarPartySize);
-
-            if (platoonId < 0) return false;
-
-            var platoon = world.Platoons.Find(platoonId);
-            if (platoon is not null)
+            while (spawnedTotal < requestedSoldiers &&
+                   platoonWave < MaxPlatoonsPerExpedition &&
+                   _trackedArmies.Count < MaxActiveWarPlatoons)
             {
-                platoon.ModTags[ModId] = tag;
-            }
-
-            PopulationSystem.HoldPlatoon(world, platoonId, ModId, held: true);
-            PopulationSystem.SendPlatoon(world, platoonId, ModId, targetPos2D);
-
-            double marchDist = Vector2.Distance(originPos, targetPos2D);
-            string atkName = state.Factions.TryGetValue(attackerId, out var atkFac) ? atkFac.Name : attackerId;
-            _trackedArmies.Add(new TrackedArmy
-            {
-                PlatoonId = platoonId,
-                Tag = tag,
-                AttackerFactionId = attackerId,
-                AttackerName = atkName,
-                TargetTownId = targetTownId,
-                TargetTownName = targetTown.Name,
-                TargetPos = targetPos3D,
-                MarchDistance = marchDist,
-                ReachedCity = false
-            });
-
-            if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
-            {
-                _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Dispatched",
-                    $"Spawned physical {atkName} war party (platoon #{platoonId}, size={platoon?.Size ?? 0}, template={templateId}) at {originTown.Name} marching to {targetTown.Name}!");
-            }
-
-            // Enforce minimum army size (>= 10 warriors): if the faction's template is small (e.g. 5 Shek warriors),
-            // spawn a second reinforcing platoon right beside it marching together to the same target!
-            if ((platoon?.Size ?? 0) < MinWarPartySize && _trackedArmies.Count < MaxActiveWarPlatoons)
-            {
-                int reinforceId = pop.SpawnPlatoon(
+                int remaining = requestedSoldiers - spawnedTotal;
+                int cap = Math.Min(remaining, MaxSoldiersPerPlatoon);
+                int platoonId = pop.SpawnPlatoon(
                     world,
                     factionIdx,
                     templateId,
                     homeSite,
-                    originPos,
+                    originPos2D,
                     minRadius: 80f,
                     maxRadius: 240f,
                     money: 500,
-                    maxMembers: DefaultWarPartySize);
+                    maxMembers: cap);
 
-                if (reinforceId >= 0)
+                if (platoonId < 0) break;
+
+                platoonWave++;
+                string tag = platoonWave == 1 ? baseTag : $"{baseTag}:w{platoonWave}";
+                var platoon = world.Platoons.Find(platoonId);
+                if (platoon is not null)
                 {
-                    var rp = world.Platoons.Find(reinforceId);
-                    if (rp is not null)
-                    {
-                        rp.ModTags[ModId] = $"{tag}:r2";
-                    }
-                    PopulationSystem.HoldPlatoon(world, reinforceId, ModId, held: true);
-                    PopulationSystem.SendPlatoon(world, reinforceId, ModId, targetPos2D);
-                    _trackedArmies.Add(new TrackedArmy
-                    {
-                        PlatoonId = reinforceId,
-                        Tag = $"{tag}:r2",
-                        AttackerFactionId = attackerId,
-                        AttackerName = atkName,
-                        TargetTownId = targetTownId,
-                        TargetTownName = targetTown.Name,
-                        TargetPos = targetPos3D,
-                        MarchDistance = marchDist,
-                        ReachedCity = false
-                    });
+                    platoon.ModTags[ModId] = tag;
                 }
+
+                PopulationSystem.HoldPlatoon(world, platoonId, ModId, held: true);
+                PopulationSystem.SendPlatoon(world, platoonId, ModId, targetPos2D);
+
+                _trackedArmies.Add(new TrackedArmy
+                {
+                    PlatoonId = platoonId,
+                    Tag = tag,
+                    AttackerFactionId = attackerId,
+                    AttackerName = atkName,
+                    TargetTownId = targetTownId,
+                    TargetTownName = targetTown.Name,
+                    OriginPos = originPos3D,
+                    TargetPos = targetPos3D,
+                    MarchDistance = marchDist,
+                    ReachedCity = false
+                });
+
+                int actualSize = Math.Max(1, platoon?.Size ?? cap);
+                spawnedTotal += actualSize;
             }
-            return true;
+
+            if (spawnedTotal > 0 && _logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+            {
+                _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Dispatched",
+                    $"Spawned physical {atkName} army ({spawnedTotal}/{requestedSoldiers} soldiers across {platoonWave} platoon(s), template={templateId}) from {originTown.Name} -> {targetTown.Name}!");
+            }
+            return spawnedTotal > 0;
         }
         catch (Exception ex)
         {
             _logger.Error(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Dispatched",
                 $"Failed spawning physical war party for {attackerId} -> {targetTownId}", ex);
-            return false;
+            return spawnedTotal > 0;
         }
+    }
+
+    private static int ParseDispatchedSize(string summary, int fallback)
+    {
+        if (string.IsNullOrEmpty(summary)) return fallback;
+        int idx = summary.IndexOf("[Size=", StringComparison.Ordinal);
+        if (idx < 0) return fallback;
+        idx += "[Size=".Length;
+        int end = summary.IndexOf(']', idx);
+        if (end <= idx) return fallback;
+        return int.TryParse(summary.AsSpan(idx, end - idx), out int parsed)
+            ? Math.Clamp(parsed, 10, MaxSoldiersPerPlatoon * MaxPlatoonsPerExpedition)
+            : fallback;
     }
 
     private bool TryApplyPhysicalConquest(
