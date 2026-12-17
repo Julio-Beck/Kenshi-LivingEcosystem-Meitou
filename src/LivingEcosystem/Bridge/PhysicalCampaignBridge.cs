@@ -6,7 +6,10 @@ using LivingEcosystem.Snapshots;
 using Meitou.Data.Gameplay;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
+using Meitou.Simulation.Bodies;
+using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Factions;
+using Meitou.Simulation.Movement.Formations;
 using Meitou.Simulation.Population;
 
 namespace LivingEcosystem.Bridge;
@@ -15,9 +18,8 @@ namespace LivingEcosystem.Bridge;
 /// Layer 2 (World Bridge — Physical Campaigns & Town Sovereignty):
 /// Translates Layer 1 strategic wars and conquests into real physical NPC platoons marching
 /// along Kenshi's road network to assault enemy cities, actively steers them in 3D when loaded
-/// (so teleporting to them or entering the city keeps them marching & fighting instead of returning home),
+/// (synchronized brisk military march, carrying downed/limping comrades, executing downed enemies),
 /// and applies physical town version overrides when a city changes sovereignty.
-/// Strictly bounded (MaxActiveWarPlatoons = 6) for rock-solid FPS.
 /// </summary>
 public sealed class PhysicalCampaignBridge
 {
@@ -31,6 +33,16 @@ public sealed class PhysicalCampaignBridge
     private const float LocalWaypointStep = 550f;
     private const double UnconsciousDisregardSeconds = 100.0;
 
+    // Synchronized military march parameters (brisk march, zero sprinting, tight cohesion)
+    private const string MarchSpeedCapKey = "le_march";
+    private const float BaseBriskMarchSpeed = 4.5f;   // Brisk military march (faster than walk, no sprinting)
+    private const float MinBriskMarchSpeed = 3.2f;    // Floor so heavy armor / carriers keep moving briskly
+    private const float LimpCarryLegFactor = 0.72f;   // Carry conscious allies whose legs are below 72% speed
+    private const float HealthyCarrierLegFactor = 0.85f;
+    private const float SquadStretchLimit = 14f;      // Slow vanguard if > 14u ahead of squad rear
+    private const float SquadCatchUpLag = 12f;        // Mild catch-up boost if > 12u behind squad leader
+    private const float ExpeditionStretchLimit = 40f; // Slow lead platoon if > 40u ahead of rear-most platoon
+
     private readonly EcosystemLogger _logger;
 
     // Resolved once at WorldReady from live PopulationData (never hashed)
@@ -41,7 +53,12 @@ public sealed class PhysicalCampaignBridge
     // Live tracked war platoons & per-defender unconscious timers (runtime only, never hashed)
     private readonly List<TrackedArmy> _trackedArmies = new(MaxActiveWarPlatoons);
     private readonly Dictionary<CharacterId, double> _unconsciousSinceSeconds = new();
-    private readonly List<Meitou.Simulation.Bodies.MedicalEvent> _scratchMedicalEvents = new(8);
+    private readonly List<MedicalEvent> _scratchMedicalEvents = new(8);
+    private readonly Dictionary<(string Attacker, string Town), float> _expeditionRearDist = new();
+    private readonly List<CharacterId> _scratchNeedsCarry = new(16);
+    private readonly List<CharacterId> _scratchNeedsAid = new(8);
+    private readonly HashSet<CharacterId> _scratchAssignedCarriers = new();
+    private readonly HashSet<CharacterId> _scratchBeingPickedUp = new();
     private long _lastProcessedEventSeq;
     private bool _indexed;
 
@@ -195,6 +212,23 @@ public sealed class PhysicalCampaignBridge
             allTowns[i].IsUnderSiege = false;
         }
 
+        // Precompute rear-most loaded platoon distance per expedition so multi-platoon armies march as ONE cohesive column
+        _expeditionRearDist.Clear();
+        for (int i = 0; i < _trackedArmies.Count; i++)
+        {
+            var a = _trackedArmies[i];
+            var p = world.Platoons.Find(a.PlatoonId);
+            if (p is null || p.Dead || p.State != PlatoonState.Loaded) continue;
+            if (!TryGetLiveSquadPosition(world, p, out var lp)) continue;
+
+            float d = MathF.Sqrt((lp.X - a.TargetPos.X) * (lp.X - a.TargetPos.X) + (lp.Z - a.TargetPos.Z) * (lp.Z - a.TargetPos.Z));
+            var key = (a.AttackerFactionId, a.TargetTownId);
+            if (!_expeditionRearDist.TryGetValue(key, out float existing) || d > existing)
+            {
+                _expeditionRearDist[key] = d;
+            }
+        }
+
         // 1. Steer existing tracked war platoons (both off-screen and loaded 3D!)
         for (int i = _trackedArmies.Count - 1; i >= 0; i--)
         {
@@ -244,6 +278,7 @@ public sealed class PhysicalCampaignBridge
 
             float dx = posX - army.TargetPos.X;
             float dz = posZ - army.TargetPos.Z;
+            float distToTarget = MathF.Sqrt(dx * dx + dz * dz);
             bool nearCity = platoon.ModArrived || (dx * dx + dz * dz) <= ArrivalRadiusSq;
 
             if (nearCity)
@@ -263,8 +298,12 @@ public sealed class PhysicalCampaignBridge
 
             if (platoon.State == PlatoonState.Loaded)
             {
-                // Loaded in 3D: actively steer into combat, regroup/heal/carry allies, execute downed/playing-dead enemies, and resume march!
-                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits, nearCity);
+                bool expeditionHoldBack = !nearCity &&
+                    _expeditionRearDist.TryGetValue((army.AttackerFactionId, army.TargetTownId), out float rearDist) &&
+                    (rearDist - distToTarget) > ExpeditionStretchLimit;
+
+                // Loaded in 3D: actively steer into combat, regroup/heal/carry downed & limping allies, execute downed enemies, and march in synchronized formation!
+                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits, nearCity, expeditionHoldBack);
 
                 if (aliveAttackers == 0)
                 {
@@ -397,7 +436,8 @@ public sealed class PhysicalCampaignBridge
         TrackedArmy army,
         int defenderFacIdx,
         FactionTraits attackerTraits,
-        bool nearCity)
+        bool nearCity,
+        bool expeditionHoldBack)
     {
         if (platoon.SquadId < 0) return (0, 1);
         var squad = world.Squads.Find(platoon.SquadId);
@@ -563,39 +603,180 @@ public sealed class PhysicalCampaignBridge
             }
         }
 
-        // 4. Scan own squad for downed/unconscious allies needing First Aid or Pickup to carry along
-        CharacterId downedAlly = default;
+        // 4. Scan own squad for:
+        //    - Downed (Unconscious/Coma) OR severely limping conscious allies (LegFactor < 0.72) needing to be carried
+        //    - Healthy squad leader & uniform brisk march speed (no sprinting, matched to slowest healthy/carrying soldier)
+        //    - Elastic cohesion bounds along the march vector so vanguard never runs away from the rear!
+        _scratchNeedsCarry.Clear();
+        _scratchNeedsAid.Clear();
+        _scratchAssignedCarriers.Clear();
+        _scratchBeingPickedUp.Clear();
+
+        var forward2D = new Vector2(moveTarget.X - squadPos.X, moveTarget.Z - squadPos.Z);
+        float fwdLen = forward2D.Length();
+        forward2D = fwdLen > 0.001f ? forward2D / fwdLen : new Vector2(1f, 0f);
+        var right2D = new Vector2(-forward2D.Y, forward2D.X);
+
+        CharacterId leaderId = squad.Leader;
+        bool leaderValid = false;
+        Vector3 leaderPos = squadPos;
         int healthyAttackers = 0;
+        float slowestHealthyTopSpeed = BaseBriskMarchSpeed;
+        float minMarchProgress = float.MaxValue;
+        float leaderProgress = 0f;
+
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var mid = squad.Members[m];
             if (!chars.IsAlive(mid) || !chars.TryResolveNext(mid, out int mSlot)) continue;
             var mCold = chars.Cold(mSlot);
-            if (mCold?.Medical is { } mm && (mm.Unconscious || mm.Coma))
+            if (mCold is null) continue;
+
+            // Already being carried on a comrade's shoulder: skip for marching/carrying scans
+            if (!mCold.CarriedBy.Equals(default(CharacterId))) continue;
+
+            var mm = mCold.Medical;
+            bool downed = mm is not null && (mm.Unconscious || mm.Coma);
+            float legFactor = mm is not null ? Speed.LegFactor(mm) : 1f;
+            bool severelyLimping = !downed && legFactor < LimpCarryLegFactor && mCold.Carrying.Equals(default(CharacterId));
+
+            if (downed)
             {
-                if (downedAlly.Equals(default(CharacterId))) downedAlly = mid;
+                _scratchNeedsAid.Add(mid);
+                _scratchNeedsCarry.Add(mid);
+                continue;
             }
-            else
+
+            if (severelyLimping)
             {
-                healthyAttackers++;
+                _scratchNeedsCarry.Add(mid);
+            }
+
+            healthyAttackers++;
+
+            // Track carriers already walking over to lift a comrade so we never interrupt their Pickup order
+            if (!mCold.CarryTarget.Equals(default(CharacterId)) && mCold.Carrying.Equals(default(CharacterId)))
+            {
+                _scratchAssignedCarriers.Add(mid);
+                _scratchBeingPickedUp.Add(mCold.CarryTarget);
+            }
+
+            // Pick/validate a healthy non-limping squad leader
+            if (!severelyLimping && mid.Equals(leaderId))
+            {
+                leaderValid = true;
+                leaderPos = nextSpan[mSlot].Position;
+            }
+
+            if (!severelyLimping)
+            {
+                float memberTop = mCold.MoverTopSpeed ?? mCold.TopSpeedNow ?? BaseBriskMarchSpeed;
+                if (memberTop > 0.5f && memberTop < slowestHealthyTopSpeed)
+                {
+                    slowestHealthyTopSpeed = memberTop;
+                }
+
+                var mPos = nextSpan[mSlot].Position;
+                float prog = (mPos.X - squadPos.X) * forward2D.X + (mPos.Z - squadPos.Z) * forward2D.Y;
+                if (prog < minMarchProgress) minMarchProgress = prog;
+            }
+        }
+
+        // Promote a healthy, non-limping member to squad leader if current leader is dead/downed/limping
+        if (!leaderValid)
+        {
+            leaderId = default;
+            for (int m = 0; m < squad.Members.Count; m++)
+            {
+                var mid = squad.Members[m];
+                if (!chars.IsAlive(mid) || !chars.TryResolveNext(mid, out int mSlot)) continue;
+                var mCold = chars.Cold(mSlot);
+                if (mCold is null || !mCold.CarriedBy.Equals(default(CharacterId))) continue;
+                if (mCold.Medical is { } mm && (mm.Unconscious || mm.Coma || Speed.LegFactor(mm) < LimpCarryLegFactor)) continue;
+                leaderId = mid;
+                leaderPos = nextSpan[mSlot].Position;
+                squad.Leader = leaderId;
+                leaderValid = true;
+                break;
+            }
+        }
+
+        if (leaderValid)
+        {
+            leaderProgress = (leaderPos.X - squadPos.X) * forward2D.X + (leaderPos.Z - squadPos.Z) * forward2D.Y;
+        }
+        if (minMarchProgress == float.MaxValue) minMarchProgress = leaderProgress;
+
+        float squadMarchPace = Math.Clamp(slowestHealthyTopSpeed, MinBriskMarchSpeed, BaseBriskMarchSpeed);
+
+        // Configure squad formation & gait
+        if (hasCombatEnemy)
+        {
+            squad.ForceSpeed = Squad.NoForceSpeed;
+        }
+        else
+        {
+            squad.Shape = FormationShape.Column;
+            squad.LeaderAhead = true;
+            squad.FormationGap = 2.4f;
+            squad.ForceSpeed = (byte)MoveSpeed.Jog;
+        }
+
+        // 4b. When out of combat, assign healthy unencumbered soldiers to pick up downed OR severely limping allies
+        if (!hasCombatEnemy && _scratchNeedsCarry.Count > 0)
+        {
+            for (int n = 0; n < _scratchNeedsCarry.Count; n++)
+            {
+                var injuredId = _scratchNeedsCarry[n];
+                if (_scratchBeingPickedUp.Contains(injuredId)) continue;
+                if (!chars.TryResolveNext(injuredId, out int injSlot)) continue;
+                var injCold = chars.Cold(injSlot);
+                if (injCold is null || !injCold.CarriedBy.Equals(default(CharacterId))) continue;
+
+                // Find an available healthy, non-carrying squadmate (prefer non-leader so column head stays steady)
+                CharacterId bestCarrier = default;
+                for (int pass = 0; pass < 2 && bestCarrier.Equals(default(CharacterId)); pass++)
+                {
+                    for (int m = 0; m < squad.Members.Count; m++)
+                    {
+                        var cid = squad.Members[m];
+                        if (cid.Equals(injuredId) || _scratchAssignedCarriers.Contains(cid)) continue;
+                        if (pass == 0 && cid.Equals(leaderId)) continue;
+                        if (!chars.IsAlive(cid) || !chars.TryResolveNext(cid, out int cSlot)) continue;
+                        var cCold = chars.Cold(cSlot);
+                        if (cCold is null || cCold.InCombat) continue;
+                        if (!cCold.CarriedBy.Equals(default(CharacterId)) || !cCold.Carrying.Equals(default(CharacterId))) continue;
+                        if (cCold.Medical is { } cm && (cm.Unconscious || cm.Coma || Speed.LegFactor(cm) < HealthyCarrierLegFactor)) continue;
+                        if (!CarrySystem.CanBeLifted(world, injCold, cCold)) continue;
+
+                        bestCarrier = cid;
+                        break;
+                    }
+                }
+
+                if (!bestCarrier.Equals(default(CharacterId)))
+                {
+                    _scratchAssignedCarriers.Add(bestCarrier);
+                    _scratchBeingPickedUp.Add(injuredId);
+                    world.GiveOrder(bestCarrier, TaskType.Pickup, target: injuredId, queued: false);
+                }
             }
         }
 
         bool hasDownedForSlaver = isSlaver && !nearestDownedForSlaver.Equals(default(CharacterId));
-        bool hasDownedAlly = !downedAlly.Equals(default(CharacterId));
         int aliveAttackers = 0;
         army.SteerTickCount++;
         bool periodicRefresh = (army.SteerTickCount % 2) == 1;
-        bool allyRescueAssigned = false;
-        bool allyHealAssigned = false;
+        int aidAssigned = 0;
         int prisonerEscortAssigned = 0;
         const int maxEscortGuards = 2;
+        int columnIndex = 0;
 
         // 5. Priority:
-        //    - Fight standing conscious enemies together
-        //    - Heal/carry downed allies (max 2 medics/carriers)
-        //    - Slaver factions assign max 2 guards to shackle/enslave downed enemies
-        //    - Main body of the army ALWAYS resumes marching immediately toward the target city!
+        //    - Combat: remove march speed cap, restore full combat sprint speed, attack together
+        //    - Post-battle: bandage downed allies, carry downed & limping allies, slavers shackle prisoners
+        //    - Synchronized Brisk March: everyone matches MoveSpeed.Jog + SpeedCaps("le_march"),
+        //      leader advances along Kenshi's road network, squadmates follow in tight Column formation!
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -603,30 +784,110 @@ public sealed class PhysicalCampaignBridge
             aliveAttackers++;
 
             var cold = chars.Cold(slot);
-            if (cold is null || cold.InCombat || (cold.Medical is { } cm && (cm.Unconscious || cm.Coma))) continue;
+            if (cold is null || !cold.CarriedBy.Equals(default(CharacterId))) continue;
+            if (cold.Medical is { } cm && (cm.Unconscious || cm.Coma)) continue;
 
             if (hasCombatEnemy)
             {
-                world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestCombatEnemy, queued: false);
+                // Restore full sprint/combat speed immediately when enemies are in range
+                cold.SpeedCaps.Remove(MarchSpeedCapKey);
+                cold.ModeOverride = null;
+                cold.RunSpeed = (byte)MoveSpeed.Run;
+
+                if (!cold.InCombat)
+                {
+                    world.GiveOrder(memberId, TaskType.UnprovokedFocusedMeleeAttack, target: nearestCombatEnemy, queued: false);
+                }
+                continue;
             }
-            else if (hasDownedAlly && !allyHealAssigned && periodicRefresh)
+
+            if (cold.InCombat)
             {
-                allyHealAssigned = true;
-                world.GiveOrder(memberId, TaskType.FirstAidOrder, target: downedAlly, queued: false);
+                cold.SpeedCaps.Remove(MarchSpeedCapKey);
+                cold.ModeOverride = null;
+                continue;
             }
-            else if (hasDownedAlly && !allyRescueAssigned && periodicRefresh)
+
+            // If this member is actively walking over to pick up an injured ally, let them finish lifting at brisk pace
+            if (_scratchAssignedCarriers.Contains(memberId))
             {
-                allyRescueAssigned = true;
-                world.GiveOrder(memberId, TaskType.Pickup, target: downedAlly, queued: false);
+                cold.RunSpeed = (byte)MoveSpeed.Jog;
+                cold.ModeOverride = (byte)MoveSpeed.Jog;
+                cold.SpeedCaps.Set(MarchSpeedCapKey, BaseBriskMarchSpeed);
+                continue;
             }
-            else if (hasDownedForSlaver && prisonerEscortAssigned < maxEscortGuards && periodicRefresh && (nearCity || healthyAttackers >= 6))
+
+            // If this limping ally is waiting to be picked up by a comrade, slow down so the carrier reaches them immediately
+            if (_scratchBeingPickedUp.Contains(memberId))
+            {
+                cold.RunSpeed = (byte)MoveSpeed.Walk;
+                cold.ModeOverride = (byte)MoveSpeed.Walk;
+                cold.SpeedCaps.Set(MarchSpeedCapKey, 0.5f);
+                continue;
+            }
+
+            // Synchronized brisk march speed (EVERY tick so nobody breaks into a sprint between order ticks!)
+            var mPos = nextSpan[slot].Position;
+            float prog = (mPos.X - squadPos.X) * forward2D.X + (mPos.Z - squadPos.Z) * forward2D.Y;
+            float memberPace = squadMarchPace;
+
+            if (expeditionHoldBack)
+            {
+                // Lead platoon slows down smoothly so trailing platoons of the same army catch up
+                memberPace = MathF.Min(memberPace, 2.1f);
+            }
+            else if ((prog - minMarchProgress) > SquadStretchLimit)
+            {
+                // Front of the squad slows down so stragglers close ranks
+                memberPace = MathF.Max(1.8f, memberPace * 0.55f);
+            }
+            else if (leaderValid && (leaderProgress - prog) > SquadCatchUpLag)
+            {
+                // Stragglers who just finished bandaging/picking up briskly catch back up into column
+                memberPace = MathF.Min(memberPace * 1.25f, 5.4f);
+            }
+
+            cold.RunSpeed = (byte)MoveSpeed.Jog;
+            cold.ModeOverride = (byte)MoveSpeed.Jog;
+            cold.SpeedCaps.Set(MarchSpeedCapKey, memberPace);
+
+            if (!periodicRefresh) continue;
+
+            if (aidAssigned < _scratchNeedsAid.Count && aidAssigned < 2 && !memberId.Equals(leaderId))
+            {
+                world.GiveOrder(memberId, TaskType.FirstAidOrder, target: _scratchNeedsAid[aidAssigned], queued: false);
+                aidAssigned++;
+            }
+            else if (hasDownedForSlaver && prisonerEscortAssigned < maxEscortGuards && !memberId.Equals(leaderId) && (nearCity || healthyAttackers >= 6))
             {
                 prisonerEscortAssigned++;
                 world.GiveOrder(memberId, TaskType.CaptureNewSlaves, target: nearestDownedForSlaver, queued: false);
             }
-            else if (periodicRefresh)
+            else if (!leaderValid || memberId.Equals(leaderId))
             {
                 world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: moveTarget, queued: false);
+            }
+            else
+            {
+                // Follow squad leader in native Column formation; if Follow order isn't accepted for this NPC,
+                // steer to an exact 2-abreast military column slot behind/beside the leader toward moveTarget!
+                var chk = world.GiveOrder(memberId, TaskType.FollowPlayerOrder, target: leaderId, queued: false);
+                if (!chk.Posted)
+                {
+                    chk = world.GiveOrder(memberId, TaskType.FollowSquadleader, target: leaderId, queued: false);
+                }
+                if (!chk.Posted)
+                {
+                    int rank = (columnIndex / 2) + 1;
+                    float side = (columnIndex % 2 == 0 ? -1f : 1f) * 1.6f;
+                    float back = rank * 2.4f;
+                    var slotTarget = new Vector3(
+                        moveTarget.X - forward2D.X * back + right2D.X * side,
+                        moveTarget.Y,
+                        moveTarget.Z - forward2D.Y * back + right2D.Y * side);
+                    world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: slotTarget, queued: false);
+                }
+                columnIndex++;
             }
         }
 
