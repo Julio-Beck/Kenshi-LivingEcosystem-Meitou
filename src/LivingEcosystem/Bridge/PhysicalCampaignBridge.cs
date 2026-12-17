@@ -181,6 +181,11 @@ public sealed class PhysicalCampaignBridge
             var platoon = world.Platoons.Find(army.PlatoonId);
             if (platoon is null || platoon.Dead)
             {
+                if (_logger.IsEnabled(LogSegment.Bridge, LogLevel.Info))
+                {
+                    _logger.Info(state.StrategicTick, LogSegment.Bridge, "PhysicalArmy.Ended",
+                        $"{army.AttackerName} war party (platoon #{army.PlatoonId}) toward {army.TargetTownName} ended (reason={(platoon is null ? "Despawned/Missing" : "Defeated/Dead")})");
+                }
                 _trackedArmies.RemoveAt(i);
                 changed = true;
                 continue;

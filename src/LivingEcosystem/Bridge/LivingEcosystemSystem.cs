@@ -196,29 +196,67 @@ public sealed class LivingEcosystemSystem :
                     var pop = world.SystemOf<Meitou.Simulation.Population.PopulationSystem>();
                     if (pop is not null && world.Players.Factions.Count > 0)
                     {
-                        int revealedCount = 0;
+                        int revealedSites = 0;
+                        int revealedCamps = 0;
                         var sites = pop.Data.Sites;
+                        var wildSites = pop.WildSites;
                         var flags = Meitou.Simulation.Player.TownKnowledge.Discovered
-                            | Meitou.Simulation.Player.TownKnowledge.Explored
-                            | Meitou.Simulation.Player.TownKnowledge.Recent;
+                            | Meitou.Simulation.Player.TownKnowledge.Explored;
 
                         for (int pf = 0; pf < world.Players.Factions.Count; pf++)
                         {
                             var playerFac = world.Players.Factions[pf];
+
+                            // 1. Reveal ALL placed sites: cities, villages, outposts, ruins, abandoned mines, ancient labs, farms, slave camps, waystations
                             for (int s = 0; s < sites.Count; s++)
                             {
-                                if (playerFac.Know(sites[s].Index, flags) && pf == 0)
+                                var site = sites[s];
+                                if (playerFac.Know(site.Index, flags) && pf == 0)
                                 {
-                                    revealedCount++;
+                                    revealedSites++;
+                                }
+                                int facIdx = pop.Data.FactionOfSite(site.Index);
+                                if (facIdx >= 0)
+                                {
+                                    playerFac.Meet(facIdx);
+                                }
+                            }
+
+                            // 2. Reveal ALL wild sites: bandit camps, nests, wildlife lairs
+                            for (int w = 0; w < wildSites.Count; w++)
+                            {
+                                var ws = wildSites[w];
+                                if (ws.Retired || ws.Nest is null || ws.Spots.Count == 0) continue;
+
+                                var spot = ws.Spots[0];
+                                var facRec = ws.Faction >= 0 && ws.Faction < pop.Data.Factions.Count
+                                    ? pop.Data.FactionRecord(ws.Faction)
+                                    : null;
+                                var campView = new Meitou.Simulation.Player.CampView(
+                                    w,
+                                    ws.Nest.Id,
+                                    ws.Nest.Name,
+                                    facRec?.Id ?? ws.Nest.Faction ?? "",
+                                    facRec?.NotReal ?? false,
+                                    new System.Numerics.Vector3(spot.X, 0f, spot.Y),
+                                    flags);
+                                if (playerFac.KnowCamp(campView, flags) && pf == 0)
+                                {
+                                    revealedCamps++;
+                                }
+                                if (ws.Faction >= 0)
+                                {
+                                    playerFac.Meet(ws.Faction);
                                 }
                             }
                         }
 
                         stateChanged = true;
-                        world.Post($"[LivingEcosystem] Revealed {revealedCount} towns on the World Map (Total sites={sites.Count}).");
+                        world.Post($"[LivingEcosystem] Full Map Revealed: {revealedSites} sites (towns/outposts/ruins/mines) + {revealedCamps} camps/nests!");
                         if (_logger.IsEnabled(LogSegment.Commands, LogLevel.Info))
                             _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "RevealAllTowns",
-                                $"Revealed {revealedCount} towns on the World Map", $"TotalSites={sites.Count}");
+                                $"Revealed {revealedSites} sites + {revealedCamps} wild camps/nests",
+                                $"TotalSites={sites.Count}, TotalWild={wildSites.Count}");
                     }
                     break;
             }

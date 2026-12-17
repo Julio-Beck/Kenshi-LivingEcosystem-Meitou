@@ -190,10 +190,15 @@ public sealed class LivingEcosystemPanelUi
         ui.Rule(x, y, w, soft: true);
         y += 8f;
 
-        // Compact global header line
-        ui.Text($"Tick #{snap.StrategicTick}  |  Towns: {snap.Towns.Count}  |  Armies Marching: {snap.ActiveArmies.Count}  |  Caravans: {snap.Caravans.Count}",
-            x, y, 12f, ColourMuted, false);
-        y += 20f;
+        // Compact global header line + quick Reveal Full Map cheat button
+        ui.Text($"Tick #{snap.StrategicTick} | Towns: {snap.Towns.Count} | Armies: {snap.ActiveArmies.Count} | Caravans: {snap.Caravans.Count}",
+            x, y + 3f, 11f, ColourMuted, false);
+        if (ui.PaperButton("le_panel_reveal_all", new UiRect(x + w - 92f, y - 2f, 92f, 22f), "Reveal Map", false,
+            "Cheat: Reveal ALL towns, outposts, ruins, mines, labs, camps & nests on the World Map"))
+        {
+            _context.Enqueue(new Commands.RevealAllTownsCommand { Tick = _context.Tick });
+        }
+        y += 24f;
 
         var contentRect = new UiRect(x, y, w, Math.Max(100f, body.Y + body.Height - y - pad));
         switch (_activeTab)
