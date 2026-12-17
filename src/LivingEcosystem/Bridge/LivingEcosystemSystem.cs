@@ -195,69 +195,106 @@ public sealed class LivingEcosystemSystem :
 
                 case RevealAllTownsCommand:
                     var pop = world.SystemOf<Meitou.Simulation.Population.PopulationSystem>();
-                    if (pop is not null && world.Players.Factions.Count > 0)
+                    if (pop is not null)
                     {
                         int revealedSites = 0;
+                        int totalOnMapSites = 0;
                         int revealedCamps = 0;
                         var sites = pop.Data.Sites;
                         var wildSites = pop.WildSites;
+                        // Include TownKnowledge.Recent (just like MapItems.Read!) so villages, outposts,
+                        // ruins, abandoned mines, ancient labs, farms, and waystations are IMMEDIATELY
+                        // visible even at full map zoom-out (WorldMap.AddPlace checks `recent` for level 0!).
                         var flags = Meitou.Simulation.Player.TownKnowledge.Discovered
-                            | Meitou.Simulation.Player.TownKnowledge.Explored;
+                            | Meitou.Simulation.Player.TownKnowledge.Explored
+                            | Meitou.Simulation.Player.TownKnowledge.Recent;
 
+                        var factionsToReveal = new List<Meitou.Simulation.Player.PlayerFaction>(Math.Max(1, world.Players.Factions.Count));
                         for (int pf = 0; pf < world.Players.Factions.Count; pf++)
                         {
-                            var playerFac = world.Players.Factions[pf];
+                            var f = world.Players.Factions[pf];
+                            if (f is not null && !factionsToReveal.Contains(f))
+                                factionsToReveal.Add(f);
+                        }
+                        if (world.Player.Seat?.Faction is { } seatFac && !factionsToReveal.Contains(seatFac))
+                        {
+                            factionsToReveal.Add(seatFac);
+                        }
+
+                        for (int pf = 0; pf < factionsToReveal.Count; pf++)
+                        {
+                            var playerFac = factionsToReveal[pf];
 
                             // 1. Reveal ALL placed sites: cities, villages, outposts, ruins, abandoned mines, ancient labs, farms, slave camps, waystations
                             for (int s = 0; s < sites.Count; s++)
                             {
                                 var site = sites[s];
+                                if (site.Index < 0) continue;
+                                if (pf == 0) totalOnMapSites++;
+
                                 if (playerFac.Know(site.Index, flags) && pf == 0)
                                 {
                                     revealedSites++;
                                 }
-                                int facIdx = pop.Data.FactionOfSite(site.Index);
-                                if (facIdx >= 0)
+
+                                try
                                 {
-                                    playerFac.Meet(facIdx);
+                                    int facIdx = pop.Data.FactionOfSite(site.Index);
+                                    if (facIdx >= 0)
+                                    {
+                                        playerFac.Meet(facIdx);
+                                    }
+                                }
+                                catch
+                                {
+                                    // Non-fatal: some ruins/neutral sites have no faction mapping
                                 }
                             }
 
                             // 2. Reveal ALL wild sites: bandit camps, nests, wildlife lairs
-                            for (int w = 0; w < wildSites.Count; w++)
+                            try
                             {
-                                var ws = wildSites[w];
-                                if (ws.Retired || ws.Nest is null || ws.Spots.Count == 0) continue;
+                                for (int w = 0; w < wildSites.Count; w++)
+                                {
+                                    var ws = wildSites[w];
+                                    if (ws.Retired || ws.Nest is null || ws.Spots.Count == 0) continue;
 
-                                var spot = ws.Spots[0];
-                                var facRec = ws.Faction >= 0 && ws.Faction < pop.Data.Factions.Count
-                                    ? pop.Data.FactionRecord(ws.Faction)
-                                    : null;
-                                var campView = new Meitou.Simulation.Player.CampView(
-                                    w,
-                                    ws.Nest.Id,
-                                    ws.Nest.Name,
-                                    facRec?.Id ?? ws.Nest.Faction ?? "",
-                                    facRec?.NotReal ?? false,
-                                    new System.Numerics.Vector3(spot.X, 0f, spot.Y),
-                                    flags);
-                                if (playerFac.KnowCamp(campView, flags) && pf == 0)
-                                {
-                                    revealedCamps++;
-                                }
-                                if (ws.Faction >= 0)
-                                {
-                                    playerFac.Meet(ws.Faction);
+                                    var spot = ws.Spots[0];
+                                    var facRec = ws.Faction >= 0 && ws.Faction < pop.Data.Factions.Count
+                                        ? pop.Data.FactionRecord(ws.Faction)
+                                        : null;
+                                    var campView = new Meitou.Simulation.Player.CampView(
+                                        w,
+                                        ws.Nest.Id,
+                                        ws.Nest.Name,
+                                        facRec?.Id ?? ws.Nest.Faction ?? "",
+                                        facRec?.NotReal ?? false,
+                                        new System.Numerics.Vector3(spot.X, 0f, spot.Y),
+                                        flags);
+                                    if (playerFac.KnowCamp(campView, flags) && pf == 0)
+                                    {
+                                        revealedCamps++;
+                                    }
+                                    if (ws.Faction >= 0)
+                                    {
+                                        playerFac.Meet(ws.Faction);
+                                    }
                                 }
                             }
+                            catch (Exception ex)
+                            {
+                                _logger.Warn(_engine.State.StrategicTick, LogSegment.Commands, "RevealAllTowns.WildSites",
+                                    $"Partial wild-site reveal warning: {ex.Message}");
+                            }
+
+                            world.Post(playerFac, $"{totalOnMapSites} location(s) added to the map (+{revealedCamps} camps/nests).");
                         }
 
                         stateChanged = true;
-                        world.Post($"[LivingEcosystem] Full Map Revealed: {revealedSites} sites (towns/outposts/ruins/mines) + {revealedCamps} camps/nests!");
                         if (_logger.IsEnabled(LogSegment.Commands, LogLevel.Info))
                             _logger.Info(_engine.State.StrategicTick, LogSegment.Commands, "RevealAllTowns",
-                                $"Revealed {revealedSites} sites + {revealedCamps} wild camps/nests",
-                                $"TotalSites={sites.Count}, TotalWild={wildSites.Count}");
+                                $"Revealed {revealedSites} new / {totalOnMapSites} total sites + {revealedCamps} camps/nests across {factionsToReveal.Count} player faction(s)",
+                                $"TotalSites={sites.Count}, TotalWild={wildSites.Count}, TownsArrayLen={(factionsToReveal.Count > 0 ? factionsToReveal[0].Towns.Length : 0)}");
                     }
                     break;
             }
