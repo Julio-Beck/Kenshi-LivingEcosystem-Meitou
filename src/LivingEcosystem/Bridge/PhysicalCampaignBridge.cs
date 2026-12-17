@@ -23,9 +23,10 @@ public sealed class PhysicalCampaignBridge
 {
     public const string ModId = "living_ecosystem";
     public const int MaxActiveWarPlatoons = 6;
-    private const int DefaultWarPartySize = 10;
+    private const int DefaultWarPartySize = 16;
     private const float ArrivalRadiusSq = 180f * 180f;
     private const float EngageEnemyRadiusSq = 240f * 240f;
+    private const float LocalWaypointStep = 550f;
 
     private readonly EcosystemLogger _logger;
 
@@ -227,14 +228,10 @@ public sealed class PhysicalCampaignBridge
 
             float posX = platoon.Position.X;
             float posZ = platoon.Position.Y;
-            if (platoon.State == PlatoonState.Loaded && platoon.SquadId >= 0)
+            if (platoon.State == PlatoonState.Loaded && TryGetLiveSquadPosition(world, platoon, out var livePos))
             {
-                var sq = world.Squads.Find(platoon.SquadId);
-                if (sq is not null && !sq.Dead)
-                {
-                    posX = sq.Position.X;
-                    posZ = sq.Position.Z;
-                }
+                posX = livePos.X;
+                posZ = livePos.Z;
             }
 
             float dx = posX - army.TargetPos.X;
@@ -341,15 +338,67 @@ public sealed class PhysicalCampaignBridge
         return changed || _trackedArmies.Count > 0;
     }
 
+    private static bool TryGetLiveSquadPosition(World world, Platoon platoon, out Vector3 position)
+    {
+        position = default;
+        if (platoon.SquadId < 0) return false;
+        var squad = world.Squads.Find(platoon.SquadId);
+        if (squad is null || squad.Dead || squad.Members.Count == 0) return false;
+
+        var chars = world.Characters;
+        var nextSpan = chars.Next;
+
+        // Prefer live leader position; fallback to first living member's actual 3D position
+        if (!squad.Leader.Equals(default(CharacterId)) &&
+            chars.IsAlive(squad.Leader) &&
+            chars.TryResolveNext(squad.Leader, out int leaderSlot) &&
+            leaderSlot >= 0 && leaderSlot < nextSpan.Length)
+        {
+            position = nextSpan[leaderSlot].Position;
+            return true;
+        }
+
+        for (int i = 0; i < squad.Members.Count; i++)
+        {
+            var m = squad.Members[i];
+            if (chars.IsAlive(m) && chars.TryResolveNext(m, out int slot) && slot >= 0 && slot < nextSpan.Length)
+            {
+                position = nextSpan[slot].Position;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static (int AliveAttackers, int AliveDefenders) SteerLoadedWarSquad(World world, Platoon platoon, TrackedArmy army, int defenderFacIdx)
     {
         if (platoon.SquadId < 0) return (0, 1);
         var squad = world.Squads.Find(platoon.SquadId);
         if (squad is null || squad.Dead || squad.Members.Count == 0) return (0, 1);
 
-        Vector3 squadPos = squad.Position;
         var chars = world.Characters;
         var nextSpan = chars.Next;
+
+        if (!TryGetLiveSquadPosition(world, platoon, out var squadPos))
+        {
+            return (0, 1);
+        }
+
+        // Compute intermediate navmesh waypoint if target city is far away (> 700 units)
+        // so loaded 3D characters always march cleanly along loaded terrain instead of failing 30,000-unit paths!
+        Vector3 moveTarget = army.TargetPos;
+        float toTargetX = army.TargetPos.X - squadPos.X;
+        float toTargetZ = army.TargetPos.Z - squadPos.Z;
+        float distSq = toTargetX * toTargetX + toTargetZ * toTargetZ;
+        if (distSq > (LocalWaypointStep + 150f) * (LocalWaypointStep + 150f))
+        {
+            float invDist = LocalWaypointStep / MathF.Sqrt(distSq);
+            moveTarget = new Vector3(
+                squadPos.X + toTargetX * invDist,
+                squadPos.Y,
+                squadPos.Z + toTargetZ * invDist);
+        }
 
         // Find nearest living defender near the squad AND count living defenders holding the city
         CharacterId nearestEnemy = default;
@@ -390,7 +439,7 @@ public sealed class PhysicalCampaignBridge
         bool hasEnemy = !nearestEnemy.Equals(default(CharacterId));
         int aliveAttackers = 0;
 
-        // Issue direct 3D combat or march orders to every living, non-fighting squad member
+        // Keep squad marching together toward the waypoint, or charge the nearest defender together
         for (int m = 0; m < squad.Members.Count; m++)
         {
             var memberId = squad.Members[m];
@@ -406,7 +455,7 @@ public sealed class PhysicalCampaignBridge
             }
             else
             {
-                world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: army.TargetPos, queued: false);
+                world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: moveTarget, queued: false);
             }
         }
 
@@ -426,14 +475,10 @@ public sealed class PhysicalCampaignBridge
 
             float x = p.Position.X;
             float z = p.Position.Y;
-            if (p.State == PlatoonState.Loaded && p.SquadId >= 0)
+            if (p.State == PlatoonState.Loaded && TryGetLiveSquadPosition(world, p, out var livePos))
             {
-                var sq = world.Squads.Find(p.SquadId);
-                if (sq is not null && !sq.Dead)
-                {
-                    x = sq.Position.X;
-                    z = sq.Position.Z;
-                }
+                x = livePos.X;
+                z = livePos.Z;
             }
 
             views.Add(new MarchingArmyView(
@@ -624,9 +669,10 @@ public sealed class PhysicalCampaignBridge
 
     private static string? PickMilitaryTemplate(FactionData fac, Meitou.Data.GameDatabase db)
     {
-        // IMPORTANT: NEVER pick from fac.SpecialSquads first! SpecialSquads often contain unique NPCs
-        // already claimed in a town, causing SpawnPlatoon to instantiate 0 members and vanish on 3D load.
-        // Always prefer regular repeatable roaming combat patrols from fac.Squads.
+        // IMPORTANT: Inspect real SquadTemplate data via SquadTemplate.From(rec) so we NEVER pick:
+        // - Unique NPC squads (IsUnique == true, which vanish when already claimed)
+        // - Traders/shopkeepers (IsTrader || HasShop)
+        // - 1-person scouts or lone messengers (prefer real multi-soldier RoamingMilitary patrols!)
         string? bestId = null;
         int bestScore = int.MinValue;
 
@@ -637,30 +683,41 @@ public sealed class PhysicalCampaignBridge
             {
                 string id = links[i].Id;
                 if (string.IsNullOrEmpty(id)) continue;
+                if (!db.Records.TryGetValue(id, out var rec)) continue;
 
-                string name = id;
-                if (db.Records.TryGetValue(id, out var rec) && !string.IsNullOrEmpty(rec.Name))
-                {
-                    name = rec.Name;
-                }
+                var tpl = SquadTemplate.From(rec);
+                if (tpl.IsUnique || tpl.IsTrader || tpl.HasShop) continue;
 
-                string lower = name.ToLowerInvariant();
-
-                // Skip non-combat, caravan, slave, refugee, or unique boss squads
+                string lower = (tpl.Name ?? id).ToLowerInvariant();
                 if (lower.Contains("caravan") || lower.Contains("trader") || lower.Contains("shop") ||
                     lower.Contains("slave") || lower.Contains("prisoner") || lower.Contains("refugee") ||
-                    lower.Contains("unique") || lower.Contains("phoenix") || lower.Contains("seta") ||
-                    lower.Contains("valtena") || lower.Contains("esata") || lower.Contains("tengu") ||
-                    lower.Contains("moll") || lower.Contains("dust king") || lower.Contains("bar"))
+                    lower.Contains("bar") || lower.Contains("civilian") || lower.Contains("farmer") ||
+                    lower.Contains("peasant") || lower.Contains("tax") || lower.Contains("prayer"))
                 {
                     continue;
                 }
 
-                int score = baseBonus;
-                if (lower.Contains("patrol")) score += 40;
+                // Estimate real soldier count from template definition
+                int expectedMembers = tpl.Leader.HasValue ? 1 : 0;
+                for (int s = 0; s < tpl.Squad.Count; s++)
+                {
+                    expectedMembers += Math.Max(1, tpl.Squad[s].V0);
+                }
+                for (int s = 0; s < tpl.Squad2.Count; s++)
+                {
+                    expectedMembers += Math.Max(1, tpl.Squad2[s].V0);
+                }
+                expectedMembers += Math.Max(0, tpl.NumRandomChars);
+
+                // Skip 1-person lone scouts if multi-soldier squads exist
+                if (expectedMembers <= 1) continue;
+
+                int score = baseBonus + Math.Min(expectedMembers, 16) * 15;
+                if (tpl.RoamingMilitary) score += 80;
+                if (lower.Contains("patrol")) score += 45;
                 if (lower.Contains("paladin") || lower.Contains("samurai") || lower.Contains("hundred") ||
-                    lower.Contains("warrior") || lower.Contains("ninja") || lower.Contains("bandit")) score += 30;
-                if (lower.Contains("war") || lower.Contains("raid") || lower.Contains("assault") || lower.Contains("army")) score += 25;
+                    lower.Contains("warrior") || lower.Contains("ninja") || lower.Contains("bandit")) score += 35;
+                if (lower.Contains("war") || lower.Contains("raid") || lower.Contains("assault") || lower.Contains("army")) score += 30;
                 if (lower.Contains("guard") || lower.Contains("squad")) score += 10;
 
                 if (score > bestScore)
@@ -671,8 +728,8 @@ public sealed class PhysicalCampaignBridge
             }
         }
 
-        EvaluateList(fac.Squads, baseBonus: 100);
-        EvaluateList(fac.SquadDefault, baseBonus: 50);
+        EvaluateList(fac.Squads, baseBonus: 120);
+        EvaluateList(fac.SquadDefault, baseBonus: 60);
         EvaluateList(fac.Residents, baseBonus: 20);
 
         if (bestId is not null) return bestId;
