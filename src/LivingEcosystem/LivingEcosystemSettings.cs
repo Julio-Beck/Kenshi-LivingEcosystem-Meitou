@@ -28,8 +28,8 @@ public sealed class LivingEcosystemSettings
 {
     public const string LoggingSubGroup = "Logging";
 
-    [Setting("Strategic tick interval (SlowWorld ticks)", Min = 1, Max = 120, Step = 1)]
-    public int StrategicTickInterval { get; set; } = 10;
+    [Setting("Strategic tick interval (SlowWorld ticks)", Min = 60, Max = 3600, Step = 60)]
+    public int StrategicTickInterval { get; set; } = 600;
 
     [Setting("Enable dynamic trade prices")]
     public bool EnableDynamicPrices { get; set; } = true;
