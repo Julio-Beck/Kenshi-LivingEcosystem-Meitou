@@ -33,15 +33,17 @@ public sealed class PhysicalCampaignBridge
     private const float LocalWaypointStep = 550f;
     private const double UnconsciousDisregardSeconds = 100.0;
 
-    // Synchronized military march parameters (brisk march, zero sprinting, tight cohesion)
+    // Synchronized military march parameters (Kenshi units/sec: Crawl=5, Walk~22, Jog/RunCap=55, Sprint=70-120)
     private const string MarchSpeedCapKey = "le_march";
-    private const float BaseBriskMarchSpeed = 4.5f;   // Brisk military march (faster than walk, no sprinting)
-    private const float MinBriskMarchSpeed = 3.2f;    // Floor so heavy armor / carriers keep moving briskly
+    private const float BaseBriskMarchSpeed = 48f;    // Crisp brisk military march (below RunCap=55, zero sprinting)
+    private const float MinBriskMarchSpeed = 30f;     // Floor so heavy armor / carriers keep moving briskly (> Walk)
+    private const float ExpeditionHoldBackSpeed = 24f;// Steady walk pace while lead platoon waits for trailing platoons
     private const float LimpCarryLegFactor = 0.72f;   // Carry conscious allies whose legs are below 72% speed
     private const float HealthyCarrierLegFactor = 0.85f;
-    private const float SquadStretchLimit = 14f;      // Slow vanguard if > 14u ahead of squad rear
-    private const float SquadCatchUpLag = 12f;        // Mild catch-up boost if > 12u behind squad leader
-    private const float ExpeditionStretchLimit = 40f; // Slow lead platoon if > 40u ahead of rear-most platoon
+    private const float SquadStretchLimit = 18f;      // Slow vanguard if > 18u ahead of squad rear
+    private const float SquadCatchUpLag = 15f;        // Mild catch-up boost if > 15u behind squad leader
+    private const float ExpeditionStretchLimit = 45f; // Slow lead platoon if > 45u ahead of rear-most platoon
+    private const float ExpeditionMaxSyncGap = 450f;  // Ignore a rear platoon stuck >450u behind so main army never stalls forever
 
     private readonly EcosystemLogger _logger;
 
@@ -300,10 +302,11 @@ public sealed class PhysicalCampaignBridge
             {
                 bool expeditionHoldBack = !nearCity &&
                     _expeditionRearDist.TryGetValue((army.AttackerFactionId, army.TargetTownId), out float rearDist) &&
-                    (rearDist - distToTarget) > ExpeditionStretchLimit;
+                    (rearDist - distToTarget) > ExpeditionStretchLimit &&
+                    (rearDist - distToTarget) <= ExpeditionMaxSyncGap;
 
                 // Loaded in 3D: actively steer into combat, regroup/heal/carry downed & limping allies, execute downed enemies, and march in synchronized formation!
-                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, platoon, army, defenderFacIdx, atkFac.Traits, nearCity, expeditionHoldBack);
+                var (aliveAttackers, activeDefenders) = SteerLoadedWarSquad(world, pop, platoon, army, defenderFacIdx, atkFac.Traits, nearCity, expeditionHoldBack);
 
                 if (aliveAttackers == 0)
                 {
@@ -432,6 +435,7 @@ public sealed class PhysicalCampaignBridge
 
     private (int AliveAttackers, int ActiveDefenders) SteerLoadedWarSquad(
         World world,
+        PopulationSystem pop,
         Platoon platoon,
         TrackedArmy army,
         int defenderFacIdx,
@@ -578,15 +582,35 @@ public sealed class PhysicalCampaignBridge
 
         bool hasCombatEnemy = !nearestCombatEnemy.Equals(default(CharacterId));
 
-        // 3b. Coup-de-grace execution: when combat ends and no standing enemies remain, execute nearby downed /
-        //     playing-dead / comatose enemies on the spot (for non-slaver armies) so nobody fakes death and freezes the army!
-        if (!hasCombatEnemy && !isSlaver && defenderFacIdx >= 0)
+        // Check if ANY member of this squad is currently fighting (including third-party bandits/wildlife!)
+        bool anyMemberInCombat = false;
+        for (int m = 0; m < squad.Members.Count; m++)
         {
+            var mid = squad.Members[m];
+            if (!chars.IsAlive(mid) || !chars.TryResolveNext(mid, out int mSlot)) continue;
+            var mCold = chars.Cold(mSlot);
+            if (mCold is not null && mCold.InCombat)
+            {
+                anyMemberInCombat = true;
+                break;
+            }
+        }
+
+        // 3b. Coup-de-grace execution: when combat ends and no standing enemies remain, execute nearby downed /
+        //     playing-dead / comatose enemies (both target city faction AND hostile third-party bandits!) so nobody fakes death and stalls the army!
+        if (!hasCombatEnemy && !anyMemberInCombat && !isSlaver)
+        {
+            var relations = pop.Data.Relations;
+            int squadFac = squad.Faction;
             int hw = Math.Min(chars.HighWater, nextSpan.Length);
             for (int s = 0; s < hw; s++)
             {
                 var c = chars.Cold(s);
-                if (c is null || c.Faction != defenderFacIdx) continue;
+                if (c is null || c.Faction == squadFac) continue;
+                bool isTargetEnemy = (defenderFacIdx >= 0 && c.Faction == defenderFacIdx)
+                    || (squadFac >= 0 && c.Faction >= 0 && relations.Get(squadFac, c.Faction) <= -25f);
+                if (!isTargetEnemy) continue;
+
                 var cid = chars.IdOf(s);
                 if (!chars.IsAlive(cid) || c.Medical is null || c.Medical.Dead) continue;
                 if (!(c.Medical.Unconscious || c.Medical.Coma || c.Medical.PlayingDead)) continue;
@@ -671,7 +695,7 @@ public sealed class PhysicalCampaignBridge
             if (!severelyLimping)
             {
                 float memberTop = mCold.MoverTopSpeed ?? mCold.TopSpeedNow ?? BaseBriskMarchSpeed;
-                if (memberTop > 0.5f && memberTop < slowestHealthyTopSpeed)
+                if (memberTop >= 15f && memberTop < slowestHealthyTopSpeed)
                 {
                     slowestHealthyTopSpeed = memberTop;
                 }
@@ -789,7 +813,7 @@ public sealed class PhysicalCampaignBridge
 
             if (hasCombatEnemy)
             {
-                // Restore full sprint/combat speed immediately when enemies are in range
+                // Restore full sprint/combat speed immediately when target-faction enemies are in range
                 cold.SpeedCaps.Remove(MarchSpeedCapKey);
                 cold.ModeOverride = null;
                 cold.RunSpeed = (byte)MoveSpeed.Run;
@@ -801,10 +825,12 @@ public sealed class PhysicalCampaignBridge
                 continue;
             }
 
-            if (cold.InCombat)
+            if (cold.InCombat || anyMemberInCombat)
             {
+                // Squad is actively fighting (e.g., road bandits): remove march cap so everyone fights together instead of half marching away!
                 cold.SpeedCaps.Remove(MarchSpeedCapKey);
                 cold.ModeOverride = null;
+                cold.RunSpeed = (byte)MoveSpeed.Run;
                 continue;
             }
 
@@ -817,34 +843,34 @@ public sealed class PhysicalCampaignBridge
                 continue;
             }
 
-            // If this limping ally is waiting to be picked up by a comrade, slow down so the carrier reaches them immediately
+            // If this limping ally is waiting to be picked up by a comrade, slow down to a gentle walk so the carrier reaches them immediately
             if (_scratchBeingPickedUp.Contains(memberId))
             {
                 cold.RunSpeed = (byte)MoveSpeed.Walk;
                 cold.ModeOverride = (byte)MoveSpeed.Walk;
-                cold.SpeedCaps.Set(MarchSpeedCapKey, 0.5f);
+                cold.SpeedCaps.Set(MarchSpeedCapKey, 12f);
                 continue;
             }
 
-            // Synchronized brisk march speed (EVERY tick so nobody breaks into a sprint between order ticks!)
+            // Synchronized brisk march speed in real Kenshi units/sec (Crawl=5, Walk~22, Jog/RunCap=55, Sprint=70-120)
             var mPos = nextSpan[slot].Position;
             float prog = (mPos.X - squadPos.X) * forward2D.X + (mPos.Z - squadPos.Z) * forward2D.Y;
             float memberPace = squadMarchPace;
 
             if (expeditionHoldBack)
             {
-                // Lead platoon slows down smoothly so trailing platoons of the same army catch up
-                memberPace = MathF.Min(memberPace, 2.1f);
+                // Lead platoon walks steadily while trailing platoons of the same army catch up
+                memberPace = MathF.Min(memberPace, ExpeditionHoldBackSpeed);
             }
             else if ((prog - minMarchProgress) > SquadStretchLimit)
             {
-                // Front of the squad slows down so stragglers close ranks
-                memberPace = MathF.Max(1.8f, memberPace * 0.55f);
+                // Front of the squad slows smoothly to brisk walk so stragglers close ranks
+                memberPace = MathF.Max(22f, memberPace * 0.65f);
             }
             else if (leaderValid && (leaderProgress - prog) > SquadCatchUpLag)
             {
                 // Stragglers who just finished bandaging/picking up briskly catch back up into column
-                memberPace = MathF.Min(memberPace * 1.25f, 5.4f);
+                memberPace = MathF.Min(memberPace * 1.25f, 62f);
             }
 
             cold.RunSpeed = (byte)MoveSpeed.Jog;
@@ -869,24 +895,16 @@ public sealed class PhysicalCampaignBridge
             }
             else
             {
-                // Follow squad leader in native Column formation; if Follow order isn't accepted for this NPC,
-                // steer to an exact 2-abreast military column slot behind/beside the leader toward moveTarget!
-                var chk = world.GiveOrder(memberId, TaskType.FollowPlayerOrder, target: leaderId, queued: false);
-                if (!chk.Posted)
-                {
-                    chk = world.GiveOrder(memberId, TaskType.FollowSquadleader, target: leaderId, queued: false);
-                }
-                if (!chk.Posted)
-                {
-                    int rank = (columnIndex / 2) + 1;
-                    float side = (columnIndex % 2 == 0 ? -1f : 1f) * 1.6f;
-                    float back = rank * 2.4f;
-                    var slotTarget = new Vector3(
-                        moveTarget.X - forward2D.X * back + right2D.X * side,
-                        moveTarget.Y,
-                        moveTarget.Z - forward2D.Y * back + right2D.Y * side);
-                    world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: slotTarget, queued: false);
-                }
+                // March in tight 2-abreast military column slots toward moveTarget at synchronized SpeedCaps pace
+                // (avoids FollowPlayerOrder huddling/freezing when the leader pauses!)
+                int rank = (columnIndex / 2) + 1;
+                float side = (columnIndex % 2 == 0 ? -1f : 1f) * 1.8f;
+                float back = rank * 2.6f;
+                var slotTarget = new Vector3(
+                    moveTarget.X - forward2D.X * back + right2D.X * side,
+                    moveTarget.Y,
+                    moveTarget.Z - forward2D.Y * back + right2D.Y * side);
+                world.GiveOrder(memberId, TaskType.MoveCusOrdered, point: slotTarget, queued: false);
                 columnIndex++;
             }
         }

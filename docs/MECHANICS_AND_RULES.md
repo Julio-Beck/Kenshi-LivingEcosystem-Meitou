@@ -66,18 +66,17 @@ Antes de atacar, a facção avalia a defesa estimada da cidade alvo contra a qua
    - Segue os waypoints reais da rede de estradas (`Platoon.Route` / `RouteStep`) com passos locais de `550` unidades para o navmesh 3D nunca falhar.
    - Pelotões carregados com `0` soldados vivos (ex.: falha de spawn em penhasco) são limpos/despawnados imediatamente para não deixar bandeiras fantasmas no mapa.
    - A bandeirinha no Mapa-Múndi rastreia a posição 3D ao vivo do **líder (ou primeiro membro vivo)** em `world.Characters.Next`, nunca a posição estática `Squad.Position`.
-3. **Prioridade Pós-Batalha (nunca travar em inimigos fingindo de morto ou em coma):**
-   1. Combater **apenas** inimigos conscientes de pé (`!Unconscious && !Coma && !PlayingDead`), removendo imediatamente o limitador de marcha (`SpeedCaps.Remove("le_march")`) e restaurando velocidade total de combate (`MoveSpeed.Run`).
-   2. **Execução real (*Coup de Grâce*):** assim que não restam inimigos de pé, exércitos não-escravagistas executam imediatamente inimigos caídos, em coma ou fingindo de morto em um raio de `75` unidades (`Medical.Kill`), eliminando o travamento pós-batalha.
+3. **Prioridade Pós-Batalha (nunca travar em inimigos ou bandidos fingindo de morto/em coma):**
+   1. Combater **apenas** inimigos conscientes de pé (`!Unconscious && !Coma && !PlayingDead`), removendo imediatamente o limitador de marcha (`SpeedCaps.Remove("le_march")`) e restaurando velocidade total de combate (`MoveSpeed.Run`). Se **qualquer** membro do esquadrão entrar em combate (inclusive com bandidos na estrada), todo o esquadrão remove o limitador e permanece junto até o fim da luta.
+   2. **Execução real (*Coup de Grâce*):** assim que o combate termina, exércitos não-escravagistas executam imediatamente inimigos caídos, em coma ou fingindo de morto (tanto da facção alvo quanto de **bandidos/facções hostis terceiras** com relação `<= -25`) em um raio de `75` unidades (`Medical.Kill`), eliminando travamentos pós-batalha.
    3. Curar aliados desmaiados/feridos (`FirstAidOrder`) e **carregar aliados caídos OU mancando** (`Pickup`): qualquer soldado inconsciente, em coma **ou consciente com perna machucada (`Speed.LegFactor < 0.72`)** é carregado no ombro por um companheiro saudável (`LegFactor >= 0.85`) para não atrasar a coluna.
    4. Facções **escravagistas** (`United Cities`): destacam no máximo **2 guardas** para algemar/escravizar caídos (`CaptureNewSlaves`).
-4. **Marcha Militar Sincronizada (sem corrida descoordenada, todos juntos no mesmo ritmo):**
-   - Formação em coluna militar (`FormationShape.Column`, `LeaderAhead = true`, `FormationGap = 2.4f`) e ritmo de **marcha rápida sem corrida** (`MoveSpeed.Jog` + `SpeedCaps("le_march")` calibrado entre `3.2` e `4.5` conforme o membro saudável/carregador mais lento).
-   - O **líder** do pelotão (promovido automaticamente para um soldado saudável caso o anterior caia ou fique mancando) avança pelos waypoints da estrada (`MoveCusOrdered`), enquanto o restante do esquadrão acompanha o líder em formação (`FollowPlayerOrder` / `FollowSquadleader`, com fallback para slots de coluna 2-a-2).
+4. **Marcha Militar Sincronizada (em unidades reais do Kenshi: Rastejar=5, Andar~22, Trote/RunCap=55, Sprint=70–120):**
+   - Formação em coluna militar 2-a-2 (`MoveCusOrdered` com slots de coluna ao longo do waypoint da estrada) e ritmo de **marcha rápida sem corrida** (`MoveSpeed.Jog` + `SpeedCaps("le_march")` calibrado entre **`30` e `48` u/s** conforme o membro saudável/carregador mais lento).
    - **Coesão elástica (intra-esquadrão e multi-pelotão):**
-     - Soldados que abrirem mais de `14` unidades à frente da retaguarda do esquadrão reduzem o passo (`55%`) até a coluna fechar.
-     - Pelotões na vanguarda que abrirem mais de `40` unidades à frente do pelotão mais atrasado da **mesma expedição** reduzem o passo (`2.1`) para que todo o exército marche como um único bloco coeso.
-     - Retardatários (`> 12` unidades atrás do líder, ex.: após fazer curativo ou levantar um ferido) recebem um leve ajuste (`1.25x`, teto `5.4`) até reentrarem na formação.
+     - Soldados que abrirem mais de `18` unidades à frente da retaguarda do esquadrão reduzem o passo (`65%`, piso `22` u/s) até a coluna fechar.
+     - Pelotões na vanguarda que abrirem mais de `45` unidades (e até `450` u) à frente do pelotão mais atrasado da **mesma expedição** reduzem para marcha cadenciada (`24` u/s) para que todo o exército marche como um único bloco coeso.
+     - Retardatários (`> 15` unidades atrás do líder, ex.: após fazer curativo ou levantar um ferido) recebem um leve ajuste (`1.25x`, teto `62` u/s) até reentrarem na formação.
 
 ---
 
