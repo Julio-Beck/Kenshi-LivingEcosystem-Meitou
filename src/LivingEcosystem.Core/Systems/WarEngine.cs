@@ -167,14 +167,17 @@ public sealed class WarEngine
         double atkRoll = 0.85 + DeterministicRng.NextDouble(state.WorldSeed, state.StrategicTick, "war_atk", counter) * 0.30;
         double defRoll = 0.85 + DeterministicRng.NextDouble(state.WorldSeed, state.StrategicTick, "war_def", counter) * 0.30;
 
-        double atkPower = (25.0 + attacker.Manpower * 0.18 + attacker.TechLevel * 6.0) / (distanceAttrition * envAttrition) * atkRoll;
-        double defPower = (targetTown.GarrisonStrength * (0.6 + targetTown.GarrisonQuality / 100.0) + targetTown.InfrastructureLevel * 8.0) * defRoll;
+        // Fortified walls & gates give intact garrisons a realistic defensive advantage
+        double fortificationMult = targetTown.GarrisonStrength > 20 ? 1.35 : 1.0;
+        double atkPower = (22.0 + attacker.Manpower * 0.14 + attacker.TechLevel * 5.0) / (distanceAttrition * envAttrition) * atkRoll;
+        double defPower = (targetTown.GarrisonStrength * (0.65 + targetTown.GarrisonQuality / 100.0) + targetTown.InfrastructureLevel * 10.0) * fortificationMult * defRoll;
 
         if (defender.Supplies < 20.0) defPower *= 0.65;
         if (attacker.Supplies < 20.0) atkPower *= 0.65;
 
-        int defenderLosses = Math.Max(1, (int)Math.Round(atkPower * 0.35));
-        int attackerLosses = Math.Max(1, (int)Math.Round(defPower * 0.25));
+        // Sustained siege attrition rather than instant 3-tick city collapses
+        int defenderLosses = Math.Max(1, (int)Math.Round(atkPower * 0.14));
+        int attackerLosses = Math.Max(1, (int)Math.Round(defPower * 0.18));
 
         targetTown.GarrisonStrength = Math.Max(0, targetTown.GarrisonStrength - defenderLosses);
         attacker.Manpower = Math.Max(0, attacker.Manpower - attackerLosses);

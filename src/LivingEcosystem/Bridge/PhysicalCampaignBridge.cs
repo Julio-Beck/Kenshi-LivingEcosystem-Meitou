@@ -85,7 +85,7 @@ public sealed class PhysicalCampaignBridge
 
             if (!_factionToMilitaryTemplate.ContainsKey(canonical))
             {
-                string? tpl = PickMilitaryTemplate(fac);
+                string? tpl = PickMilitaryTemplate(fac, data.Db);
                 if (!string.IsNullOrEmpty(tpl))
                 {
                     _factionToMilitaryTemplate[canonical] = tpl;
@@ -522,12 +522,63 @@ public sealed class PhysicalCampaignBridge
         return best;
     }
 
-    private static string? PickMilitaryTemplate(FactionData fac)
+    private static string? PickMilitaryTemplate(FactionData fac, Meitou.Data.GameDatabase db)
     {
-        if (fac.SpecialSquads is { Count: > 0 }) return fac.SpecialSquads[0].Id;
+        // IMPORTANT: NEVER pick from fac.SpecialSquads first! SpecialSquads often contain unique NPCs
+        // already claimed in a town, causing SpawnPlatoon to instantiate 0 members and vanish on 3D load.
+        // Always prefer regular repeatable roaming combat patrols from fac.Squads.
+        string? bestId = null;
+        int bestScore = int.MinValue;
+
+        void EvaluateList(IReadOnlyList<RecordLink>? links, int baseBonus)
+        {
+            if (links is null) return;
+            for (int i = 0; i < links.Count; i++)
+            {
+                string id = links[i].Id;
+                if (string.IsNullOrEmpty(id)) continue;
+
+                string name = id;
+                if (db.Records.TryGetValue(id, out var rec) && !string.IsNullOrEmpty(rec.Name))
+                {
+                    name = rec.Name;
+                }
+
+                string lower = name.ToLowerInvariant();
+
+                // Skip non-combat, caravan, slave, refugee, or unique boss squads
+                if (lower.Contains("caravan") || lower.Contains("trader") || lower.Contains("shop") ||
+                    lower.Contains("slave") || lower.Contains("prisoner") || lower.Contains("refugee") ||
+                    lower.Contains("unique") || lower.Contains("phoenix") || lower.Contains("seta") ||
+                    lower.Contains("valtena") || lower.Contains("esata") || lower.Contains("tengu") ||
+                    lower.Contains("moll") || lower.Contains("dust king") || lower.Contains("bar"))
+                {
+                    continue;
+                }
+
+                int score = baseBonus;
+                if (lower.Contains("patrol")) score += 40;
+                if (lower.Contains("paladin") || lower.Contains("samurai") || lower.Contains("hundred") ||
+                    lower.Contains("warrior") || lower.Contains("ninja") || lower.Contains("bandit")) score += 30;
+                if (lower.Contains("war") || lower.Contains("raid") || lower.Contains("assault") || lower.Contains("army")) score += 25;
+                if (lower.Contains("guard") || lower.Contains("squad")) score += 10;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestId = id;
+                }
+            }
+        }
+
+        EvaluateList(fac.Squads, baseBonus: 100);
+        EvaluateList(fac.SquadDefault, baseBonus: 50);
+        EvaluateList(fac.Residents, baseBonus: 20);
+
+        if (bestId is not null) return bestId;
         if (fac.Squads is { Count: > 0 }) return fac.Squads[0].Id;
-        if (fac.Residents is { Count: > 0 }) return fac.Residents[0].Id;
         if (fac.SquadDefault is { Count: > 0 }) return fac.SquadDefault[0].Id;
+        if (fac.Residents is { Count: > 0 }) return fac.Residents[0].Id;
         return null;
     }
 
